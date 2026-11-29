@@ -143,7 +143,7 @@ fn start_telemetry_worker(cfg: SharedConfig, telemetry_source: TelemetrySource) 
         port: tcfg.port,
         use_tls: tcfg.use_tls,
         digest_auth_credentials: None,
-        basic_auth_credentials: tcfg.credentials.clone(),
+        basic_auth_credentials: tcfg.credentials.as_ref().map(|(user, password)| (user.clone(), password.val.clone())),
         endpoint_path: "/".to_string(),
         subprotocol: Some(TELEMETRY_PROTOCOL_VERSION.to_string()),
         user_agent: format!("BlueStation/{}", tetra_core::STACK_VERSION),
@@ -153,9 +153,12 @@ fn start_telemetry_worker(cfg: SharedConfig, telemetry_source: TelemetrySource) 
     };
 
     let report_link_latency = tcfg.report_link_latency;
+    let automatic_hamtetra = tcfg.automatic_hamtetra;
     thread::spawn(move || {
         let transport = WebSocketTransport::new(ws_config);
-        let mut worker = TelemetryWorker::new(telemetry_source, transport).with_link_latency(report_link_latency);
+        let mut worker = TelemetryWorker::new(telemetry_source, transport)
+            .with_link_latency(report_link_latency)
+            .for_hamtetra_monitoring(automatic_hamtetra);
         worker.run();
     })
 }
@@ -727,6 +730,10 @@ fn main() {
             primary_error,
         } => (config, Some((fallback_path, primary_error))),
     };
+    // A stale fallback may predate the operator's telemetry opt-out.
+    if fallback_info.is_some() && stack_cfg.telemetry.as_ref().is_some_and(|telemetry| telemetry.automatic_hamtetra) {
+        stack_cfg.telemetry = None;
+    }
     // Multi-cell: every cell advertises its siblings as neighbours for reselection.
     stack_cfg.add_sibling_neighbours();
 

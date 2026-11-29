@@ -26,30 +26,22 @@ Escolhe **Procurar atualizações**, revê a versão proposta e confirma a atual
 
 A primeira versão do canal parte do Bost v0.6.8 e inclui [a validação dos módulos SoapySDR µCell BB e SXceiver](https://github.com/Aitorrio/bost-flowstation/pull/106). O ensaio em Raspberry Pi ARM64 validou a compilação e as duas configurações. A validação de emissão e receção com uma placa µCell BB física está pendente.
 
-### Enviar telemetria ao Core HamTetra-CT
+### Telemetria automática no Core HamTetra-CT
 
-O canal inclui telemetria opcional para o painel TMO. Cada operador pode ativar o envio na sua estação. Usa as credenciais Brew atribuídas à própria estação e insere-as apenas na configuração do Bost.
+Depois da atualização, um TMO que use Brew com TLS para `core.hamtetra.pt` envia telemetria automaticamente para o Core na porta HTTPS 443. O Bost usa o login Brew completo da própria estação e abre um WebSocket dedicado. O envio automático aplica-se às estações cujas células pertencem à mesma rede.
 
-No painel, abre **Configuração**, edita o TOML avançado e acrescenta ou atualiza a secção existente.
+O painel TMO pode apresentar o modelo da placa anfitriã e do SDR ativo, CPU, RAM, estado dos rádios, RSSI em dBFS e latência da ligação. O envio automático exclui mensagens SDS, coordenadas, áudio e identidades de chamadas privadas.
+
+Em **Infraestrutura**, escolhe o modo **Desativado** para parar o envio. No TOML avançado, o equivalente para uma configuração automática é:
 
 ```toml
 [telemetry]
-enabled = true
-host = "core.hamtetra.pt"
-port = 443
-use_tls = true
-username = "LOGIN_BREW_DA_ESTACAO"
-password = "PASSWORD_BREW_DA_ESTACAO"
-radio_state_snapshot = true
-report_link_latency = true
-report_system_resources = true
+enabled = false
 ```
 
-Guarda e aplica a configuração numa janela sem chamadas. Nas estações TMO cujo login Brew tem nove dígitos, usa os nove dígitos completos. Para parar o envio, define `enabled = false`.
+Uma secção `[telemetry]` com destino próprio tem precedência sobre o modo automático. Usa o modo **Manual** para escolher outro destino. [Configuração manual, protocolo e campos de telemetria](Docs/native-telemetry.md)
 
-O painel TMO do Core pode apresentar o modelo da placa anfitriã e do SDR ativo, CPU, RAM, estado dos rádios e latência da ligação de telemetria. O RSSI recebido é expresso em dBFS. A ligação WebSocket de telemetria funciona em paralelo com a ligação Brew. [Protocolo e campos de telemetria](Docs/native-telemetry.md)
-
-Para integrar o estado público dos TMO noutra aplicação, consulta o [JSON do Core na porta HTTPS 443](https://core.hamtetra.pt/api/public/tmos). O JSON apresenta os dados públicos mais recentes recebidos pelo Core.
+Consulta os dados no browser em [Estações TMO](https://core.hamtetra.pt/telemetria) ou noutra aplicação pelo [JSON público do Core](https://core.hamtetra.pt/api/public/tmos).
 
 ## What is Bost FlowStation?
 

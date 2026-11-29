@@ -3,6 +3,10 @@ use std::collections::HashMap;
 use serde::Deserialize;
 use toml::Value;
 
+use super::config::{SecretField, StackConfig, StackMode};
+
+const HAMTETRA_HOST: &str = "core.hamtetra.pt";
+
 /// Telemetry endpoint configuration
 #[derive(Debug, Clone)]
 pub struct CfgTelemetry {
@@ -15,7 +19,9 @@ pub struct CfgTelemetry {
     /// Optional path to a DER-encoded CA certificate for self-signed TLS
     pub ca_cert: Option<String>,
     /// Optional (username, password) for HTTP Basic authentication
-    pub credentials: Option<(String, String)>,
+    pub credentials: Option<(String, SecretField)>,
+    /// Limit implicit reporting to station monitoring events.
+    pub automatic_hamtetra: bool,
     /// Opt-in radio and MCCH-role snapshots for receivers supporting both new variants.
     pub radio_state_snapshot: bool,
     /// Report station-measured WebSocket Ping/Pong RTT only to a compatible receiver.
@@ -27,6 +33,52 @@ pub struct CfgTelemetry {
     /// Optional station position (latitude, longitude) in decimal degrees, reported to the
     /// telemetry server. `None` when unset or (0, 0); nothing is reported then.
     pub site_location: Option<(f64, f64)>,
+}
+
+impl CfgTelemetry {
+    /// Derive the default receiver from an eligible station's effective Brew profile.
+    pub fn automatic_for_hamtetra(cfg: &StackConfig) -> Option<Self> {
+        let brew = cfg.brew.as_ref()?;
+        let host = brew.host.strip_suffix('.').unwrap_or(&brew.host);
+        if cfg.stack_mode != StackMode::Bs
+            || !brew.tls
+            || !host.eq_ignore_ascii_case(HAMTETRA_HOST)
+            || cfg.extra_cells.iter().any(|cell| {
+                cell.network.as_deref().is_some_and(|name| name != cfg.network)
+            })
+        {
+            return None;
+        }
+
+        let username = brew.username.as_ref().filter(|id| !id.is_empty() && id.as_str() != "0")?;
+        let password = brew.password.as_ref().filter(|pw| !pw.as_ref().is_empty())?;
+        Some(Self {
+            host: HAMTETRA_HOST.to_owned(),
+            port: 443,
+            use_tls: true,
+            ca_cert: None,
+            credentials: Some((username.clone(), password.clone())),
+            automatic_hamtetra: true,
+            radio_state_snapshot: true,
+            report_link_latency: true,
+            report_system_resources: true,
+            site_name: None,
+            site_location: None,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TelemetrySwitch {
+    pub(super) enabled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum TelemetrySection {
+    Switch(TelemetrySwitch),
+    Manual(CfgTelemetryDto),
 }
 
 #[derive(Deserialize)]
@@ -96,6 +148,7 @@ pub fn apply_telemetry_patch(src: CfgTelemetryDto) -> Result<CfgTelemetry, Strin
     };
 
     Ok(CfgTelemetry {
+        automatic_hamtetra: false,
         radio_state_snapshot: src.radio_state_snapshot,
         report_link_latency: src.report_link_latency,
         report_system_resources: src.report_system_resources,
@@ -105,7 +158,7 @@ pub fn apply_telemetry_patch(src: CfgTelemetryDto) -> Result<CfgTelemetry, Strin
         port: src.port,
         use_tls: src.use_tls,
         credentials: match (src.username, src.password) {
-            (Some(u), Some(p)) => Some((u, p)),
+            (Some(u), Some(p)) => Some((u, p.into())),
             (None, None) => None,
             _ => return Err("telemetry: both username and password must be set for credentials".to_string()),
         },

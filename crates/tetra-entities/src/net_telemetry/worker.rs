@@ -77,6 +77,7 @@ pub struct TelemetryWorker<T: NetworkTransport> {
     last_connect_attempt: Option<Instant>,
     radio_snapshot_generation: u64,
     link_latency: Option<LinkLatencyProbe>,
+    hamtetra_monitoring: bool,
 }
 
 impl<T: NetworkTransport> TelemetryWorker<T> {
@@ -88,6 +89,7 @@ impl<T: NetworkTransport> TelemetryWorker<T> {
             last_connect_attempt: None,
             radio_snapshot_generation: 0,
             link_latency: None,
+            hamtetra_monitoring: false,
         }
     }
 
@@ -96,6 +98,12 @@ impl<T: NetworkTransport> TelemetryWorker<T> {
     pub fn with_link_latency(mut self, enabled: bool) -> Self {
         let supported = self.transport.observe_pongs(enabled);
         self.link_latency = (enabled && supported).then(LinkLatencyProbe::default);
+        self
+    }
+
+    /// Limita a configuração automática aos dados usados pelo painel do HamTetra.
+    pub fn for_hamtetra_monitoring(mut self, enabled: bool) -> Self {
+        self.hamtetra_monitoring = enabled;
         self
     }
 
@@ -112,11 +120,7 @@ impl<T: NetworkTransport> TelemetryWorker<T> {
                 POLL_TIMEOUT
             };
             match self.source.recv_timeout(poll_timeout) {
-                RecvEvent::Event(event) if is_local_only(&event) => {}
-                RecvEvent::Event(event) => {
-                    tracing::debug!("telemetry event received: {:?}", event);
-                    self.forward_event(&event);
-                }
+                RecvEvent::Event(event) => self.forward_queued_event(event),
                 RecvEvent::Timeout => {
                     // No event — fall through to heartbeat maintenance
                 }
@@ -147,6 +151,14 @@ impl<T: NetworkTransport> TelemetryWorker<T> {
 
     fn reconnect_due(&self) -> bool {
         self.last_connect_attempt.is_none_or(|last| last.elapsed() >= RECONNECT_DELAY)
+    }
+
+    fn forward_queued_event(&mut self, mut event: TelemetryEvent) {
+        if is_local_only(&event) || (self.hamtetra_monitoring && !prepare_hamtetra_event(&mut event)) {
+            return;
+        }
+        tracing::debug!("telemetry event received: {:?}", event);
+        self.forward_event(&event);
     }
 
     fn forward_event(&mut self, event: &TelemetryEvent) {
@@ -294,6 +306,68 @@ fn is_local_only(event: &TelemetryEvent) -> bool {
     )
 }
 
+/// Os novos eventos ficam fora do envio automático até serem revistos.
+fn prepare_hamtetra_event(event: &mut TelemetryEvent) -> bool {
+    match event {
+        TelemetryEvent::CellsSnapshot { cells, .. } => {
+            for cell in cells {
+                // Os argumentos do SDR e os erros do driver podem conter endereços ou números de série.
+                cell.device = None;
+                cell.rf_detail = None;
+                cell.network.clear();
+            }
+            true
+        }
+        TelemetryEvent::HealthSnapshot(health) => {
+            health.last_action = None;
+            for domain in &mut health.domains {
+                domain.detail.clear();
+            }
+            true
+        }
+        TelemetryEvent::MsGroupCatalogSnapshot { groups, .. } => {
+            groups.retain(|group| group.is_attached);
+            for group in groups {
+                group.mnemonic = None;
+                group.attachment_mode = None;
+            }
+            true
+        }
+        TelemetryEvent::TsVoiceActivity { speaker_issi, .. } => {
+            // A ocupação do canal é suficiente quando a atividade não distingue chamadas privadas e de grupo.
+            *speaker_issi = None;
+            true
+        }
+        TelemetryEvent::TelemetryLinkLatency { source, .. } => source.as_str() == LINK_LATENCY_SOURCE,
+        TelemetryEvent::StationVersion { .. }
+        | TelemetryEvent::MsRegistration { .. }
+        | TelemetryEvent::MsDeregistration { .. }
+        | TelemetryEvent::MsTimeoutDrop { .. }
+        | TelemetryEvent::MsGroupAttach { .. }
+        | TelemetryEvent::MsGroupsSnapshot { .. }
+        | TelemetryEvent::MsGroupDetach { .. }
+        | TelemetryEvent::MsRssi { .. }
+        | TelemetryEvent::MsCell { .. }
+        | TelemetryEvent::MsEnergySaving { .. }
+        | TelemetryEvent::MsSecurity { .. }
+        | TelemetryEvent::GroupCallStarted { .. }
+        | TelemetryEvent::GroupCallEnded { .. }
+        | TelemetryEvent::CallSpeakerChanged { is_group: true, .. }
+        | TelemetryEvent::SysHealth { .. }
+        | TelemetryEvent::RadioStateSnapshot { .. }
+        | TelemetryEvent::CellControlSnapshot { .. }
+        | TelemetryEvent::SysResourceSnapshot { .. }
+        | TelemetryEvent::SdrInventorySnapshot { .. }
+        | TelemetryEvent::SdrHealth { .. }
+        | TelemetryEvent::TxQuality { .. }
+        | TelemetryEvent::CellRf {
+            event: CellRfEvent::SdrHealth { .. } | CellRfEvent::TxQuality { .. },
+            ..
+        } => true,
+        _ => false,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -310,6 +384,64 @@ mod tests {
     use crate::network::transports::mock::MockTransport;
     use crate::network::transports::quic::QuicTransport;
     use crate::network::transports::websocket::{WebSocketTransport, WebSocketTransportConfig};
+
+    #[test]
+    fn hamtetra_monitoring_filters_the_wire_stream_without_changing_manual_telemetry() {
+        let fixture = include_str!("fixtures/native-station-monitoring.json");
+        let mut events: Vec<TelemetryEvent> = serde_json::from_str(fixture).unwrap();
+        events.push(TelemetryEvent::SdsLog {
+            direction: "rx".into(),
+            source_issi: 2680001,
+            dest_issi: 2680002,
+            is_group: false,
+            protocol_id: 130,
+            text: "TESTE-SDS-PRIVADO".into(),
+            message_ref: None,
+        });
+        events.push(TelemetryEvent::SiteLocation {
+            name: None,
+            lat: 38.8,
+            lon: -9.1,
+        });
+
+        for automatic in [false, true] {
+            let (_, source) = telemetry_channel();
+            let mut worker = TelemetryWorker::new(source, MockTransport::new()).for_hamtetra_monitoring(automatic);
+            worker.try_connect();
+            worker.radio_snapshot_generation = 7; // Geração usada pela amostra.
+            for event in events.iter().cloned() {
+                worker.forward_queued_event(event);
+            }
+            let wire: Vec<serde_json::Value> = worker
+                .transport
+                .sent_payloads()
+                .iter()
+                .map(|bytes| serde_json::from_slice(bytes).unwrap())
+                .collect();
+            for name in [
+                "SysResourceSnapshot",
+                "SdrInventorySnapshot",
+                "GroupCallStarted",
+                "CellControlSnapshot",
+            ] {
+                assert!(wire.iter().any(|event| event.get(name).is_some()), "{name}");
+            }
+            for name in ["SdsLog", "SiteLocation", "IndividualCallStarted", "IndividualCallEnded"] {
+                assert_eq!(wire.iter().any(|event| event.get(name).is_some()), !automatic, "{name}");
+            }
+            let group_floor = |event: &serde_json::Value| event["CallSpeakerChanged"]["is_group"].as_bool();
+            assert!(wire.iter().any(|event| group_floor(event) == Some(true)));
+            assert_eq!(wire.iter().any(|event| group_floor(event) == Some(false)), !automatic);
+            let voice = wire.iter().filter_map(|event| event.get("TsVoiceActivity"));
+            assert_eq!(voice.clone().any(|event| !event["speaker_issi"].is_null()), !automatic);
+            assert!(voice.count() > 0);
+            let cells = wire.iter().find_map(|event| event.get("CellsSnapshot")).unwrap();
+            let cell = &cells["cells"][0];
+            assert_eq!(cell["main_carrier"], 1527);
+            assert_eq!(cell["device"].is_null(), automatic);
+            assert_eq!(cell["rf_detail"].is_null(), automatic);
+        }
+    }
 
     #[test]
     fn queued_events_cannot_bypass_reconnect_backoff() {

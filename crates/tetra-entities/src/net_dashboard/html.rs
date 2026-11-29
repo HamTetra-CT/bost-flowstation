@@ -6697,11 +6697,15 @@ label.cp-chk{display:flex;flex-direction:row;align-items:center;gap:8px;font-siz
         </summary>
         <div class="cfg-adv-body">
           <div class="help-text" style="margin-bottom:8px" data-i18n="roam_telemetry_help"></div>
-          <label class="sw-row">
-            <span class="sw-text" data-i18n="roam_link_on">Connect</span>
-            <span class="sw"><input type="checkbox" id="rm-tel-on" onchange="roamLinkState('tel')"><i></i></span>
+          <label class="field">
+            <span data-i18n="roam_tel_mode">Telemetry mode</span>
+            <select id="rm-tel-mode" class="form-input" onchange="roamTelemetryState()">
+              <option value="auto" data-i18n="roam_tel_auto">Automatic</option>
+              <option value="manual" data-i18n="roam_tel_manual">Manual</option>
+              <option value="disabled" data-i18n="roam_tel_disabled">Off</option>
+            </select>
           </label>
-          <div class="group-list">
+          <div class="group-list" id="rm-tel-manual">
             <label class="field"><span data-i18n="roam_link_host">Server (host)</span><input type="text" id="rm-tel-host" class="form-input" autocomplete="off" spellcheck="false"></label>
             <label class="field"><span data-i18n="roam_net_port">Port</span><input type="number" id="rm-tel-port" class="form-input" min="1" max="65535" placeholder="443"></label>
             <label class="field" style="cursor:pointer"><input type="checkbox" id="rm-tel-tls"> <span><span data-i18n="roam_link_tls">TLS (wss://)</span></span></label>
@@ -6709,8 +6713,8 @@ label.cp-chk{display:flex;flex-direction:row;align-items:center;gap:8px;font-siz
             <label class="field"><span data-i18n="roam_link_user">Username</span><input type="text" id="rm-tel-user" class="form-input" autocomplete="off" spellcheck="false"></label>
             <label class="field"><span data-i18n="roam_net_pass">Password</span><input type="password" id="rm-tel-pass" class="form-input" autocomplete="new-password"></label>
             <label class="field"><span data-i18n="roam_tel_site">Site name (optional)</span><input type="text" id="rm-tel-site" class="form-input" autocomplete="off"></label>
-            <label class="field"><span data-i18n="roam_tel_lat">Latitude (decimal degrees)</span><input type="number" id="rm-tel-lat" class="form-input" min="-90" max="90" step="0.0001" placeholder="48.2083"></label>
-            <label class="field"><span data-i18n="roam_tel_lon">Longitude (decimal degrees)</span><input type="number" id="rm-tel-lon" class="form-input" min="-180" max="180" step="0.0001" placeholder="16.3725"></label>
+            <label class="field"><span data-i18n="roam_tel_lat">Latitude (decimal degrees)</span><input type="number" id="rm-tel-lat" class="form-input" min="-90" max="90" step="0.0001"></label>
+            <label class="field"><span data-i18n="roam_tel_lon">Longitude (decimal degrees)</span><input type="number" id="rm-tel-lon" class="form-input" min="-180" max="180" step="0.0001"></label>
           </div>
           <div class="help-text" id="rm-tel-note" style="margin-top:8px"></div>
           <div style="margin-top:10px"><button class="btn btn-primary" onclick="roamSave()"><span class="btn-icon" data-icon="save"></span><span data-i18n="save">Save</span></button></div>
@@ -8454,6 +8458,7 @@ const LANGS={
     roam_help_slow_hy:'SLOW_RESELECT_HYSTERESIS (clause 18.5.4): how much better a neighbour must be when the serving cell is improvable. Default 10 dB.',
     roam_help_presence:'Seconds of silence before the station sends a radio a D-LOCATION UPDATE COMMAND (clause 16.4.4) to check it is still there; unanswered, it shows as unavailable. With several cells in one location area the command is sent on all of them. 0 = off. Default 30.',
     roam_tel_title:'Telemetry',roam_cmd_title:'Remote command / control',roam_telemetry_help:'[telemetry]: the station pushes its live state (radios, calls, cells, position) to a telemetry server over a WebSocket, e.g. a Brew server that shows it on its map. Switched off, the values stay in the config but the station does not connect. Saving restarts the station.',roam_command_help:'[command]: outbound control connection to a control server (WebSocket), which can then manage this station remotely. Switched off, the values stay in the config but the station does not connect. Saving restarts the station.',roam_link_on:'Connect',roam_link_host:'Server (host)',roam_link_tls:'TLS (wss://)',roam_link_user:'Username',roam_link_pass_saved:'saved (leave empty to keep)',roam_link_ca_field:'CA certificate (optional)',roam_link_ca_tls:'{what}: a CA certificate needs TLS. Switch TLS on or empty the CA certificate field.',roam_link_need_host:'{what}: a server (host) is required when it is switched on.',roam_tel_site:'Site name (optional)',roam_tel_lat:'Latitude (decimal degrees)',roam_tel_lon:'Longitude (decimal degrees)',roam_tel_need_pos:'Telemetry: give both latitude and longitude as decimal numbers, or leave both empty.',
+    roam_tel_mode:'Telemetry mode',roam_tel_auto:'Automatic',roam_tel_manual:'Manual',roam_tel_disabled:'Off',roam_tel_auto_to:'The station uses its Brew credentials to send telemetry to {host}:{port}.',roam_tel_auto_unavailable:'Automatic telemetry requires an eligible HamTetra Brew connection. You can configure a server manually.',
     roam_help_link_host:'Host name or IP address of the server, without wss:// or a path. Port 443 with TLS is the usual setup behind a web server.',roam_help_link_user:'Login for HTTP Basic authentication. Leave empty for none; then the password is removed too. Basic authentication is only base64, so use TLS for anything over the internet.',roam_help_link_tls:'Connect with wss:// (encrypted). Default on. A CA certificate needs TLS.',roam_help_link_ca:'Only for a server with a certificate from your own CA (ca_cert): absolute path to that CA certificate on this station, DER or PEM, e.g. /etc/ssl/certs/ca.der. The link then trusts only this CA. Leave empty when not used: the station checks the server against the system CAs (Let\'s Encrypt and the like). Needs TLS; the file is checked when you save.',roam_help_link_pass:'Never shown again once saved. Leave empty to keep the saved password.',roam_help_tel_pos:'Position of the station in decimal degrees (WGS 84), 4 decimals are about 11 m. Latitude −90 to 90 (north positive), longitude −180 to 180 (east positive). Empty or 0/0: no position is sent.',roam_help_tel_site:'Name shown with the position on the server map. Optional.',
     roam_help_n_id:'Cell identifier CA (5 bits, table 18.64): unique in this cell\'s list. Sibling cells take the first free ones.',
     roam_help_n_carrier:'Main carrier number of the neighbour (12 bits). With another band plan also set the carrier extension.',
@@ -9146,6 +9151,7 @@ const LANGS={
     roam_help_slow_hy:'SLOW_RESELECT_HYSTERESIS (cláusula 18.5.4): cuánto mejor debe ser una vecina cuando la celda servidora es mejorable. Por defecto 10 dB.',
     roam_help_presence:'Segundos de silencio antes de que la estación envíe a una radio un D-LOCATION UPDATE COMMAND (cláusula 16.4.4) para comprobar que sigue ahí; sin respuesta aparece como no disponible. Con varias celdas en un área de localización el comando se envía en todas. 0 = apagado. Por defecto 30.',
     roam_tel_title:'Telemetría',roam_cmd_title:'Comando / control remoto',roam_telemetry_help:'[telemetry]: la estación envía su estado en vivo (radios, llamadas, celdas, posición) a un servidor de telemetría por WebSocket, p. ej. un servidor Brew que la muestra en su mapa. Apagado, los valores quedan en la configuración pero la estación no se conecta. Guardar reinicia la estación.',roam_command_help:'[command]: conexión saliente de control a un servidor de control (WebSocket), que puede gestionar esta estación a distancia. Apagado, los valores quedan en la configuración pero la estación no se conecta. Guardar reinicia la estación.',roam_link_on:'Conectar',roam_link_host:'Servidor (host)',roam_link_tls:'TLS (wss://)',roam_link_user:'Usuario',roam_link_pass_saved:'guardada (dejar vacío para conservarla)',roam_link_ca_field:'Certificado CA (opcional)',roam_link_ca_tls:'{what}: un certificado CA necesita TLS. Activa TLS o vacía el campo del certificado CA.',roam_link_need_host:'{what}: hace falta un servidor (host) cuando está activado.',roam_tel_site:'Nombre del sitio (opcional)',roam_tel_lat:'Latitud (grados decimales)',roam_tel_lon:'Longitud (grados decimales)',roam_tel_need_pos:'Telemetría: indica latitud y longitud como números decimales, o deja ambas vacías.',
+    roam_tel_mode:'Modo de telemetría',roam_tel_auto:'Automática',roam_tel_manual:'Manual',roam_tel_disabled:'Desactivada',roam_tel_auto_to:'La estación usa sus credenciales de Brew para enviar telemetría a {host}:{port}.',roam_tel_auto_unavailable:'La telemetría automática requiere una conexión Brew compatible de HamTetra. Puedes configurar un servidor manualmente.',
     roam_help_link_host:'Nombre o dirección IP del servidor, sin wss:// ni ruta. El puerto 443 con TLS es lo habitual detrás de un servidor web.',roam_help_link_user:'Usuario para autenticación HTTP Basic. Vacío = sin autenticación; entonces también se borra la contraseña. Basic solo es base64: usa TLS para todo lo que pase por internet.',roam_help_link_tls:'Conectar con wss:// (cifrado). Activado por defecto. Un certificado CA necesita TLS.',roam_help_link_ca:'Solo para un servidor con un certificado de tu propia CA (ca_cert): ruta absoluta a ese certificado CA en esta estación, DER o PEM, p. ej. /etc/ssl/certs/ca.der. El enlace confía entonces solo en esa CA. Déjalo vacío si no se usa: la estación comprueba el servidor con las CA del sistema (Let\'s Encrypt y similares). Necesita TLS; el archivo se comprueba al guardar.',roam_help_link_pass:'Una vez guardada no se vuelve a mostrar. Déjala vacía para conservar la guardada.',roam_help_tel_pos:'Posición de la estación en grados decimales (WGS 84); 4 decimales son unos 11 m. Latitud −90 a 90 (norte positivo), longitud −180 a 180 (este positivo). Vacío o 0/0: no se envía posición.',roam_help_tel_site:'Nombre que se muestra con la posición en el mapa del servidor. Opcional.',
     roam_help_n_id:'Identificador de celda CA (5 bits, tabla 18.64): único en la lista de esta celda. Las celdas hermanas toman los primeros libres.',
     roam_help_n_carrier:'Número de portadora principal de la vecina (12 bits). Con otro plan de banda pon también la extensión de portadora.',
@@ -9687,6 +9693,14 @@ const LANGS={
   },
 // Portuguese (Portugal) and French translations by Gustavo Encarnação — CS7ATL.
   pt:{
+    "roam_tel_title":"Telemetria",
+    "roam_tel_mode":"Modo de telemetria",
+    "roam_tel_auto":"Automática",
+    "roam_tel_manual":"Manual",
+    "roam_tel_disabled":"Desativada",
+    "roam_tel_auto_to":"A estação usa as credenciais Brew para enviar telemetria para {host}:{port}.",
+    "roam_tel_auto_unavailable":"A telemetria automática requer uma ligação Brew elegível ao HamTetra. Podes configurar um servidor manualmente.",
+    "roam_telemetry_help":"A estação envia o seu estado por WebSocket. Ao desativar o envio, as definições manuais são guardadas. Guardar reinicia a estação.",
     "ui_language":"Idioma",
     "sys_power_reporting": "{n} sensor(es) a enviar dados",
     "sys_power_total": "Total: {value} W",
@@ -21000,28 +21014,41 @@ async function roamMnToggle(el){
   if(!await roamSave({multi_network_enabled:on}))roamMnShow(!!(roamData&&roamData.multi_network_enabled));
   else if(dropNets){const m=(document.getElementById('roam-msg')||{}).textContent||'';await loadRoaming();setText('roam-msg',m);}
 }
-// [telemetry] / [command]: the outbound links (switch = enabled, values stay when off).
-// Vienna as the default position, 4 decimals (about 11 m, enough for a map pin).
-const ROAM_DEFAULT_POS={lat:48.2083,lon:16.3725};
+let roamTelemetrySavedMode='auto';
+function roamTelemetryMode(){
+  return (document.getElementById('rm-tel-mode')||{}).value||'auto';
+}
+function roamTelemetryState(){
+  const mode=roamTelemetryMode();
+  const fields=document.getElementById('rm-tel-manual');
+  if(fields)fields.style.display=mode==='manual'?'':'none';
+  const key={auto:'roam_tel_auto',manual:'roam_tel_manual',disabled:'roam_tel_disabled'}[mode];
+  setText('rm-tel-state',t(key));
+  const endpoint=roamData&&roamData.telemetry_automatic;
+  const note=endpoint?t('roam_tel_auto_to',endpoint):t('roam_tel_auto_unavailable');
+  setText('rm-tel-note',mode==='auto'?note:'');
+}
 function roamRenderLinks(){
+  const telemetry=roamData.telemetry;
+  roamTelemetrySavedMode=telemetry&&!telemetry.enabled?'disabled':telemetry&&telemetry.host!=null?'manual':'auto';
+  vcSet('rm-tel-mode',roamTelemetrySavedMode);
+  vcSet('rm-cmd-on',!!(roamData.command&&roamData.command.enabled));
   [['tel','telemetry'],['cmd','command']].forEach(([p,k])=>{
     const l=roamData[k];
-    vcSet('rm-'+p+'-on',!!(l&&l.enabled));
     vcSet('rm-'+p+'-host',l?l.host:'');
     vcSet('rm-'+p+'-port',l&&l.port!=null?l.port:443);
-    vcSet('rm-'+p+'-tls',l?!!l.use_tls:true);
+    vcSet('rm-'+p+'-tls',l&&(p==='cmd'||l.host!=null)?!!l.use_tls:true);
     vcSet('rm-'+p+'-user',l?l.username:'');
     vcSet('rm-'+p+'-pass','');
     const pw=document.getElementById('rm-'+p+'-pass');
     if(pw)pw.placeholder=l&&l.password_set?t('roam_link_pass_saved'):'';
     vcSet('rm-'+p+'-ca',l&&l.ca_cert?l.ca_cert:'');
-    roamLinkState(p);
   });
-  const l=roamData.telemetry;
-  vcSet('rm-tel-site',l?l.site_name:'');
-  // Not configured yet: start from Vienna. Configured without a position: leave it empty.
-  vcSet('rm-tel-lat',l?l.latitude:ROAM_DEFAULT_POS.lat);
-  vcSet('rm-tel-lon',l?l.longitude:ROAM_DEFAULT_POS.lon);
+  vcSet('rm-tel-site',telemetry&&telemetry.site_name);
+  vcSet('rm-tel-lat',telemetry&&telemetry.latitude);
+  vcSet('rm-tel-lon',telemetry&&telemetry.longitude);
+  roamTelemetryState();
+  roamLinkState('cmd');
 }
 // Remote command / control off: same double confirmation as Fleet Control (it runs over this channel).
 async function roamCmdToggle(box){
@@ -21037,7 +21064,7 @@ function roamLinkBody(p,withPos){
   const val=id=>((document.getElementById(id)||{}).value||'');
   const port=parseInt(val('rm-'+p+'-port'),10);
   const b={
-    enabled:!!(document.getElementById('rm-'+p+'-on')||{}).checked,
+    enabled:p==='tel'||!!(document.getElementById('rm-'+p+'-on')||{}).checked,
     host:val('rm-'+p+'-host').trim(),
     port:isFinite(port)?port:null,
     use_tls:!!(document.getElementById('rm-'+p+'-tls')||{}).checked,
@@ -21074,8 +21101,15 @@ async function roamSave(extra){
   };
   if(roamNetEdits.length)body.networks=roamNetEdits;
   {const rr=roamReregBody();if(rr.error){setText('roam-msg',rr.error);alert(rr.error);return false;}if(rr.list.length)body.reregister=rr.list;}
-  body.telemetry=roamLinkBody('tel',true);body.command=roamLinkBody('cmd',false);
-  {const e=roamLinkCheck(body.telemetry,t('roam_tel_title'))||roamLinkCheck(body.command,t('roam_cmd_title'));if(e){setText('roam-msg',e);alert(e);return false;}}
+  const telemetryMode=roamTelemetryMode();
+  body.command=roamLinkBody('cmd',false);
+  if(telemetryMode==='manual')body.telemetry=roamLinkBody('tel',true);
+  else if(telemetryMode!==roamTelemetrySavedMode)body.telemetry=telemetryMode==='auto'?null:{enabled:false};
+  {
+    const telemetryError=telemetryMode==='manual'?roamLinkCheck(body.telemetry,t('roam_tel_title')):'';
+    const error=telemetryError||roamLinkCheck(body.command,t('roam_cmd_title'));
+    if(error){setText('roam-msg',error);alert(error);return false;}
+  }
   if(extra&&typeof extra==='object'&&!(extra instanceof Event))Object.assign(body,extra);
   if(body.cells[0].location_area==null){setText('roam-msg',t('roam_need_la'));return false;}
   if(!confirm(t('roam_confirm_save')))return false;
@@ -21086,6 +21120,7 @@ async function roamSave(extra){
   try{
     const r=await fetch('/api/roaming',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     setText('roam-msg',await r.text());
+    if(r.ok)roamTelemetrySavedMode=telemetryMode;
     return r.ok;
   }catch(e){setText('roam-msg',String(e));return false;}
 }

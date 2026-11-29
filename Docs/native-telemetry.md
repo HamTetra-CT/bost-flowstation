@@ -6,7 +6,19 @@ frequencies, registered radios, group calls and individual calls. No Brew protoc
 extension is needed to consume these events. Current-radio resynchronisation can
 be enabled separately for a receiver that supports the new snapshot variants.
 
-## Configure the station
+## HamTetra-CT default
+
+A base station with a TLS Brew profile for `core.hamtetra.pt` and all active cells
+on that network reports station metrics to the HamTetra-CT receiver over WSS on
+port 443. It uses the station's existing Brew login and password. The automatic
+feed excludes SDS, position, audio and private call identities. Event options
+for an explicitly configured receiver remain configurable as described below.
+
+An explicit `[telemetry]` destination overrides the default. Set
+`[telemetry]` with `enabled = false` to disable reporting. The station also
+suspends automatic reporting when it boots from a recovery configuration.
+
+## Configure a receiver manually
 
 Add the following section to the station configuration, using the hostname, port
 and credentials assigned by the telemetry service operator:
@@ -26,9 +38,8 @@ endpoint must accept the WebSocket subprotocol **`bluestation-telemetry-v2`**.
 When sharing a listener with another protocol, route the upgrade by subprotocol
 while preserving authentication headers.
 
-This connection is configured separately from `[brew]` and the dashboard login.
-Setting up Brew alone does not configure telemetry. Both telemetry credential
-fields must be present together, or both omitted for a receiver that permits
+Manual telemetry credentials are independent of `[brew]` and the dashboard
+login. Both telemetry credential fields must be present together, or both omitted for a receiver that permits
 anonymous access. A monitoring service should authenticate each station and bind
 its events to that connection's authorised station identity; events do not carry
 an authenticated station login in each payload.
