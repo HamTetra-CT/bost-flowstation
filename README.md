@@ -19,9 +19,9 @@ Para atualizar uma estação Bost FlowStation já instalada, abre **Sistema → 
 | Git URL | `https://github.com/HamTetra-CT/bost-flowstation.git` |
 | Branch | `bost-stable` |
 
-Carrega em **Procurar atualizações** e confirma a instalação numa janela sem chamadas. A atualização inclui as correções SoapySDR e a telemetria opcional. Cada operador pode ativar o envio no Bost com as credenciais Brew da sua própria estação. [Guia de configuração e ativação](https://github.com/HamTetra-CT/bost-flowstation/tree/bost-stable#canal-ota-hamtetra-ct)
+Carrega em **Procurar atualizações** e confirma a instalação numa janela sem chamadas. A atualização ativa a telemetria por defeito nos TMO ligados por Brew com TLS a `core.hamtetra.pt`, com as credenciais Brew já guardadas. Em **Infraestrutura**, cada operador pode mudar o destino ou desativar o envio. [Guia do canal OTA](https://github.com/HamTetra-CT/bost-flowstation/tree/bost-stable#canal-ota-hamtetra-ct)
 
-Qualquer pessoa pode consultar o estado público atual dos TMO em JSON por HTTPS na porta 443. Procura pelo indicativo da estação em `stations`. [JSON público da telemetria](https://core.hamtetra.pt/telemetria)
+Consulta o estado público dos TMO no browser em [Estações TMO](https://core.hamtetra.pt/telemetria) ou procura o indicativo em `stations` no [JSON público](https://core.hamtetra.pt/api/public/tmos).
 
 ## What is Bost FlowStation?
 
