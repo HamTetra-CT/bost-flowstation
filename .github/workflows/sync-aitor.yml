@@ -1,0 +1,104 @@
+name: Sincronizar com o Bost do Aitor
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/sync-aitor.yml'
+      - 'tools/sync-aitor.sh'
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+    inputs:
+      publicar:
+        description: Publicar no canal OTA após os testes
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-aitor-beta
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Preparar candidato
+    if: github.repository == 'HamTetra-CT/bost-flowstation' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      update: ${{ steps.merge.outputs.update }}
+      stable: ${{ steps.merge.outputs.stable }}
+      upstream: ${{ steps.merge.outputs.upstream }}
+      candidate: ${{ steps.merge.outputs.candidate }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Verificar histórico e preparar fusão
+        id: merge
+        run: bash tools/sync-aitor.sh "$RUNNER_TEMP/bost-sync" >> "$GITHUB_OUTPUT"
+
+  validate:
+    name: Compilar e testar em Linux ARM64
+    needs: plan
+    if: needs.plan.outputs.update == 'true' || github.event_name == 'push'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    env:
+      BOST_SYNC_STABLE: ${{ needs.plan.outputs.stable }}
+      BOST_SYNC_UPSTREAM: ${{ needs.plan.outputs.upstream }}
+      BOST_SYNC_CANDIDATE: ${{ needs.plan.outputs.candidate }}
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Verificar o candidato a testar
+        run: |
+          bash tools/sync-aitor.sh "$RUNNER_TEMP/bost-sync" "$BOST_SYNC_STABLE" "$BOST_SYNC_UPSTREAM" "$BOST_SYNC_CANDIDATE"
+          git -C "$RUNNER_TEMP/bost-sync" switch --quiet --detach "$BOST_SYNC_CANDIDATE"
+      - name: Instalar dependências de compilação
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsoapysdr-dev
+          rustup toolchain install 1.96.0 --profile minimal
+      - name: Compilar e executar os testes
+        run: |
+          cd "$RUNNER_TEMP/bost-sync"
+          cargo +1.96.0 build --workspace --locked
+          cargo +1.96.0 test --workspace --locked --no-fail-fast
+
+  promote:
+    name: Publicar no canal OTA HamTetra
+    needs: [plan, validate]
+    if: needs.plan.outputs.update == 'true' && (github.event_name == 'schedule' || inputs.publicar)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      BOST_SYNC_STABLE: ${{ needs.plan.outputs.stable }}
+      BOST_SYNC_UPSTREAM: ${{ needs.plan.outputs.upstream }}
+      BOST_SYNC_CANDIDATE: ${{ needs.plan.outputs.candidate }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Reconstituir a fusão validada sem executar o candidato
+        run: bash tools/sync-aitor.sh "$RUNNER_TEMP/bost-sync" "$BOST_SYNC_STABLE" "$BOST_SYNC_UPSTREAM" "$BOST_SYNC_CANDIDATE"
+      - name: Atualizar bost-stable
+        env:
+          BOST_SYNC_PUSH_TOKEN: ${{ github.token }}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$BOST_SYNC_PUSH_TOKEN" | base64 -w 0)
+          printf '::add-mask::%s\n' "$auth"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+            git -C "$RUNNER_TEMP/bost-sync" push --porcelain hamtetra "$BOST_SYNC_CANDIDATE:refs/heads/bost-stable"
+          published=$(git -C "$RUNNER_TEMP/bost-sync" ls-remote --exit-code hamtetra refs/heads/bost-stable)
+          [[ "${published%%$'\t'*}" == "$BOST_SYNC_CANDIDATE" ]]
+          printf 'Publicado %s no canal bost-stable.\n' "$BOST_SYNC_CANDIDATE"

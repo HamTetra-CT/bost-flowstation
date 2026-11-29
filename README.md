@@ -23,6 +23,12 @@ Carrega em **Procurar atualizações** e confirma a instalação numa janela sem
 
 Consulta o estado público dos TMO no browser em [Estações TMO](https://core.hamtetra.pt/telemetria) ou procura o indicativo em `stations` no [JSON público](https://core.hamtetra.pt/api/public/tmos).
 
+### Sincronização com o Aitor
+
+O canal OTA HamTetra acompanha a branch [`beta` do Aitor](https://github.com/Aitorrio/bost-flowstation/tree/beta) desde a v0.6.9. O [GitHub Actions](https://github.com/HamTetra-CT/bost-flowstation/actions/workflows/sync-aitor.yml) verifica novas revisões diariamente, integra o histórico com as alterações HamTetra e compila e executa os testes em Linux ARM64 antes de atualizar `bost-stable`. Um conflito ou falha nos testes mantém a versão OTA publicada e fica registado na execução.
+
+Em **Actions → Sincronizar com o Bost do Aitor → Run workflow**, a opção **Publicar no canal OTA após os testes** permite promover o candidato manualmente. Por defeito a execução manual só valida.
+
 ## What is Bost FlowStation?
 
 **Bost FlowStation** is a fork of [FlowStation](https://github.com/razvanzeces/flowstation) focused on **easy Raspberry Pi installs** and **day-to-day operation from the web dashboard** — without living in SSH and `config.toml`.
