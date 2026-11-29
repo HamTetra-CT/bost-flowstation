@@ -10,6 +10,19 @@
 
 </div>
 
+## Atualizar pelo canal HamTetra-CT
+
+Para atualizar uma estação Bost FlowStation já instalada, abre **Sistema → Atualizar** e seleciona **Custom git URL**.
+
+| Campo | Valor |
+| --- | --- |
+| Git URL | `https://github.com/HamTetra-CT/bost-flowstation.git` |
+| Branch | `bost-stable` |
+
+Carrega em **Procurar atualizações** e confirma a instalação numa janela sem chamadas. A atualização inclui as correções SoapySDR e a telemetria opcional. Cada operador pode ativar o envio no Bost com as credenciais Brew da sua própria estação. [Guia de configuração e ativação](https://github.com/HamTetra-CT/bost-flowstation/tree/bost-stable#canal-ota-hamtetra-ct)
+
+Qualquer pessoa pode consultar o estado público atual dos TMO em JSON por HTTPS na porta 443. Procura pelo indicativo da estação em `stations`. [JSON público da telemetria](https://core.hamtetra.pt/telemetria)
+
 ## What is Bost FlowStation?
 
 **Bost FlowStation** is a fork of [FlowStation](https://github.com/razvanzeces/flowstation) focused on **easy Raspberry Pi installs** and **day-to-day operation from the web dashboard** — without living in SSH and `config.toml`.
