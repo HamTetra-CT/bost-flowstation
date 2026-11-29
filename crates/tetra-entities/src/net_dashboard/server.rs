@@ -2082,8 +2082,11 @@ fn run_installer(update: &SharedUpdateState, src_dir: &std::path::Path, script: 
         // SAFETY: only async-signal-safe libc calls between fork and exec.
         unsafe {
             cmd.pre_exec(|| {
-                let param = libc::sched_param { sched_priority: 0 };
-                libc::sched_setscheduler(0, libc::SCHED_OTHER, &param);
+                #[cfg(target_os = "linux")]
+                {
+                    let param = libc::sched_param { sched_priority: 0 };
+                    libc::sched_setscheduler(0, libc::SCHED_OTHER, &param);
+                }
                 libc::setpriority(libc::PRIO_PROCESS, 0, 10);
                 Ok(())
             });
@@ -2939,7 +2942,13 @@ impl DashboardServer {
                     );
                 }
                 TelemetryEvent::CellRf { .. } => {} // handled above
-                TelemetryEvent::StationVersion { .. } | TelemetryEvent::SiteLocation { .. } => {}
+                TelemetryEvent::StationVersion { .. }
+                | TelemetryEvent::SiteLocation { .. }
+                | TelemetryEvent::RadioStateSnapshot { .. }
+                | TelemetryEvent::CellControlSnapshot { .. }
+                | TelemetryEvent::TelemetryLinkLatency { .. }
+                | TelemetryEvent::SysResourceSnapshot { .. }
+                | TelemetryEvent::SdrInventorySnapshot { .. } => {}
             }
         }
         if let Some(json) = msg {
@@ -3109,6 +3118,12 @@ fn serve_security_generate(stream: PrefixedConn, body: &str) {
 
 fn event_to_ws_msg(event: &TelemetryEvent) -> Option<String> {
     let v = match event {
+        // The local dashboard already owns this state; this opt-in event is for remote consumers.
+        TelemetryEvent::RadioStateSnapshot { .. }
+        | TelemetryEvent::CellControlSnapshot { .. }
+        | TelemetryEvent::TelemetryLinkLatency { .. }
+        | TelemetryEvent::SysResourceSnapshot { .. }
+        | TelemetryEvent::SdrInventorySnapshot { .. } => return None,
         TelemetryEvent::MsRegistration { issi } => serde_json::json!({"type":"ms_registered","issi":issi}),
         TelemetryEvent::MsCell { issi, cell } => serde_json::json!({"type":"ms_cell","issi":issi,"cell":cell}),
         TelemetryEvent::CellRf { cell, event } => return cell_rf_ws_value(*cell, event).and_then(|v| serde_json::to_string(&v).ok()),

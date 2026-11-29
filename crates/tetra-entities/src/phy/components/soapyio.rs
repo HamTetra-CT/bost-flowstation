@@ -19,6 +19,7 @@ pub struct RxResult {
 }
 
 pub struct SoapyIo {
+    sdr_model: Option<&'static str>,
     rx_ch: usize,
     tx_ch: usize,
     rx_fs: f64,
@@ -233,6 +234,7 @@ impl SoapyIo {
             soapycheck!("activate TX stream", tx.activate(None));
         }
         Ok(Self {
+            sdr_model: public_sdr_model(&sdr_settings.name),
             rx_ch,
             tx_ch,
             rx_fs,
@@ -247,6 +249,10 @@ impl SoapyIo {
             rx,
             tx,
         })
+    }
+
+    pub(super) fn sdr_model(&self) -> Option<&'static str> {
+        self.sdr_model
     }
 
     /// Log a recoverable RX stream error, rate-limited so a burst of overflows
@@ -535,6 +541,36 @@ impl super::calibration::PhyDevice for SoapyIo {
 
     fn list_sx_register_ifaces(&self) -> Vec<String> {
         self.dev.list_register_interfaces().unwrap_or_default()
+    }
+}
+
+/// Convert the profile of an opened device into a public model label. Keep unknown models
+/// and adapter-supplied strings out of telemetry.
+fn public_sdr_model(profile: &str) -> Option<&'static str> {
+    Some(match profile {
+        "SXceiver" => "SXceiver",
+        "µCell" => "µCell BB",
+        "Pluto" => "PlutoSDR",
+        "LimeSDR USB" => "LimeSDR USB",
+        "LimeSDR Mini 2.0" => "LimeSDR Mini 2.0",
+        "LimeNET Micro" => "LimeNET Micro",
+        "USRP B200" => "USRP B200",
+        "USRP B210" => "USRP B210",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod model_tests {
+    use super::public_sdr_model;
+
+    #[test]
+    fn public_models_omit_unrecognised_profiles_and_device_arguments() {
+        assert_eq!(public_sdr_model("SXceiver"), Some("SXceiver"));
+        assert_eq!(public_sdr_model("µCell"), Some("µCell BB"));
+        assert_eq!(public_sdr_model("Pluto"), Some("PlutoSDR"));
+        assert_eq!(public_sdr_model("Unknown USRP model"), None);
+        assert_eq!(public_sdr_model("driver=sx,serial=private"), None);
     }
 }
 

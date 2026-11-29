@@ -1,0 +1,51 @@
+{
+  "source_commit": "3a7e896222d46777d01ee8aaa63e67ed191220d1",
+  "samples": [
+    {
+      "bitcode_hex": "000087d61200",
+      "event": {
+        "MsRegistration": {
+          "issi": 1234567
+        }
+      }
+    },
+    {
+      "bitcode_hex": "092a00028e030087d61200f1050200",
+      "event": {
+        "GroupCallStarted": {
+          "call_id": 42,
+          "caller_issi": 1234567,
+          "carrier_num": 1521,
+          "gssi": 910,
+          "priority": 0,
+          "ts": 2
+        }
+      }
+    },
+    {
+      "bitcode_hex": "210087d6120001010100",
+      "event": {
+        "MsSecurity": {
+          "authenticated": true,
+          "encrypting": false,
+          "issi": 1234567
+        }
+      }
+    },
+    {
+      "bitcode_hex": "1701cdcc4c4001116370755f746865726d616c2074656d7031009a995542",
+      "event": {
+        "SysHealth": {
+          "sensors": [
+            {
+              "kind": "temperature",
+              "name": "cpu_thermal temp1",
+              "value": 53.400001525878906
+            }
+          ],
+          "total_power_w": 3.200000047683716
+        }
+      }
+    }
+  ]
+}

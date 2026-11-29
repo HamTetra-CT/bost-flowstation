@@ -129,6 +129,10 @@ pub struct MmBs {
     registration_command_last_frame: Option<i32>,
     registration_check_last_tick: Option<Instant>,
     registration_probe_receipts: HashMap<u32, tetra_core::tx_receipt::TxReporter>,
+    radio_snapshot_last_emit: Option<Instant>,
+    radio_snapshot_dirty: bool,
+    radio_snapshot_request_generation: u64,
+    radio_snapshots_enabled: bool,
 
     // ── Air-interface security (EN 300 392-7) ──────────────────────────────────────────────
     /// Radios we have challenged and are waiting on (U-AUTHENTICATION RESPONSE / RESULT).
@@ -203,6 +207,7 @@ const GROUP_REPORT_REQUEST_COOLDOWN: std::time::Duration = std::time::Duration::
 
 impl MmBs {
     pub fn new(config: SharedConfig, telemetry: Option<TelemetrySink>, control: Option<ControlEndpoint>) -> Self {
+        let radio_snapshots_enabled = config.config().telemetry.as_ref().is_some_and(|t| t.radio_state_snapshot);
         let mut client_mgr = MmClientMgr::new(telemetry.clone());
         let cell_id = config.config().cell_id.0;
         {
@@ -233,6 +238,10 @@ impl MmBs {
             registration_command_last_frame: None,
             registration_check_last_tick: None,
             registration_probe_receipts: HashMap::new(),
+            radio_snapshot_last_emit: None,
+            radio_snapshot_dirty: false,
+            radio_snapshot_request_generation: 0,
+            radio_snapshots_enabled,
             auth_pending: HashMap::new(),
             auth_passed: HashMap::new(),
             registration_authenticated: HashMap::new(),
@@ -1495,6 +1504,76 @@ impl MmBs {
             tracing::info!("Sending D-LOCATION UPDATE COMMAND to returning MS {} to request group report", issi);
             self.send_d_location_update_command(queue, issi, handle);
         }
+        let observed_at = Instant::now();
+        self.client_mgr.note_accepted_registration(issi, observed_at);
+        self.publish_radio_state_snapshot(observed_at, true);
+    }
+
+    /// Read only on MM's owner thread. A reconnect sends a generation request through the
+    /// telemetry channel, never a cross-thread read of client_mgr or a stale snapshot replay.
+    fn publish_radio_state_snapshot(&mut self, now: Instant, changed: bool) {
+        if !self.radio_snapshots_enabled {
+            return;
+        }
+        let Some(sink) = &self.telemetry else {
+            return;
+        };
+        let cell = self.config.config().cell_id.0;
+        let generation = sink.radio_snapshot_generation();
+        if generation != self.radio_snapshot_request_generation {
+            self.radio_snapshot_request_generation = generation;
+            self.radio_snapshot_dirty = true;
+        }
+        self.radio_snapshot_dirty |= changed;
+        // Coalesce a registration burst; reconnect and registration changes wait at most 200 ms.
+        let interval = if self.radio_snapshot_dirty {
+            Duration::from_millis(200)
+        } else {
+            Duration::from_secs(5)
+        };
+        if self
+            .radio_snapshot_last_emit
+            .is_some_and(|last| now.saturating_duration_since(last) < interval)
+        {
+            return;
+        }
+        let state = self.config.state_read();
+        let mut radios: Vec<_> = self
+            .client_mgr
+            .all_known_issis()
+            .into_iter()
+            .filter_map(|issi| {
+                let client = self.client_mgr.get_client_by_issi(issi)?;
+                if client.state != MmClientState::Attached || !state.subscribers.is_registered(issi) {
+                    return None;
+                }
+                let last_contact_at = client
+                    .last_accepted_registration_at
+                    .map_or(client.last_uplink_time, |registration_at| registration_at.max(client.last_uplink_time));
+                Some(crate::net_telemetry::events::RadioStateInfo {
+                    issi,
+                    energy_saving_mode: client.energy_saving_mode as u8,
+                    rssi_dbfs: client.last_rssi.filter(|value| value.is_finite()),
+                    last_uplink_age_ms: now
+                        .saturating_duration_since(last_contact_at)
+                        .as_millis()
+                        .min(u64::MAX as u128) as u64,
+                    // auth_passed is a consumed, 5-second gate cache and can include optional
+                    // unauthenticated acceptance. It is not a registration-scoped proof.
+                    authenticated: None,
+                    registration_encrypted: if client.ciphering_known {
+                        state.subscribers.encrypted(issi)
+                    } else {
+                        None
+                    },
+                })
+            })
+            .collect();
+        drop(state);
+        radios.sort_unstable_by_key(|radio| radio.issi);
+        sink.send(crate::net_telemetry::TelemetryEvent::RadioStateSnapshot { cell, generation, radios });
+        self.radio_snapshot_last_emit = Some(now);
+        self.radio_snapshot_dirty = false;
     }
 
     /// Rebuild StackState.ee_monitoring_windows from the live client registry. See the field doc
@@ -3521,6 +3600,7 @@ impl TetraEntityTrait for MmBs {
     fn set_config(&mut self, config: SharedConfig) {
         // Re-apply the [security] registry bounds so a config swap can't leave the caps behind.
         let sec = config.config();
+        self.radio_snapshots_enabled = sec.telemetry.as_ref().is_some_and(|t| t.radio_state_snapshot);
         self.client_mgr
             .set_limits(sec.security.max_registered_clients, sec.security.registration_rate_limit_per_min);
         self.config = config;
@@ -3581,6 +3661,7 @@ impl TetraEntityTrait for MmBs {
         // unsolicited traffic to a sleeping MS's wake window without reading stale data. Rebuilt
         // wholesale (like CMCE's active_call_ts) â€” empty when no MS is in energy economy.
         self.publish_monitoring_windows();
+        self.publish_radio_state_snapshot(Instant::now(), false);
     }
 
     fn rx_prim(&mut self, queue: &mut MessageQueue, message: SapMsg) {
@@ -5150,3 +5231,6 @@ mod presence_tests {
 #[cfg(test)]
 #[path = "sc3_tests.rs"]
 mod sc3_tests;
+#[cfg(test)]
+#[path = "radio_state_snapshot_tests.rs"]
+mod radio_state_snapshot_tests;

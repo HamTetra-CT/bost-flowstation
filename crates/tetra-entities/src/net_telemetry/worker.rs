@@ -25,12 +25,58 @@ const POLL_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// How long to wait between reconnection attempts when the transport is down.
 const RECONNECT_DELAY: Duration = Duration::from_secs(15);
+const LINK_LATENCY_INTERVAL: Duration = Duration::from_secs(2);
+const LINK_LATENCY_TIMEOUT: Duration = Duration::from_secs(3);
+const LINK_LATENCY_POLL: Duration = Duration::from_millis(20);
+const LINK_LATENCY_SOURCE: &str = "station_websocket_ping_pong";
+
+#[derive(Default)]
+struct LinkLatencyProbe {
+    last_probe_at: Option<Instant>,
+    pending: Option<([u8; 16], Instant)>,
+}
+
+impl LinkLatencyProbe {
+    fn observe(&mut self, payload: &[u8], received_at: Instant) -> Option<Option<u32>> {
+        let (nonce, sent_at) = self.pending.as_ref()?;
+        if payload != nonce {
+            return None;
+        }
+        let elapsed = received_at.checked_duration_since(*sent_at)?;
+        self.pending = None;
+        if elapsed >= LINK_LATENCY_TIMEOUT {
+            Some(None)
+        } else {
+            Some(Some(elapsed.as_millis() as u32))
+        }
+    }
+
+    fn expire(&mut self, now: Instant) -> bool {
+        let expired = self
+            .pending
+            .as_ref()
+            .is_some_and(|(_, sent_at)| now.saturating_duration_since(*sent_at) >= LINK_LATENCY_TIMEOUT);
+        if expired {
+            self.pending = None;
+        }
+        expired
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        self.pending.is_none()
+            && self
+                .last_probe_at
+                .is_none_or(|last| now.saturating_duration_since(last) >= LINK_LATENCY_INTERVAL)
+    }
+}
 
 pub struct TelemetryWorker<T: NetworkTransport> {
     source: TelemetrySource,
     transport: T,
     connected: bool,
     last_connect_attempt: Option<Instant>,
+    radio_snapshot_generation: u64,
+    link_latency: Option<LinkLatencyProbe>,
 }
 
 impl<T: NetworkTransport> TelemetryWorker<T> {
@@ -40,7 +86,17 @@ impl<T: NetworkTransport> TelemetryWorker<T> {
             transport,
             connected: false,
             last_connect_attempt: None,
+            radio_snapshot_generation: 0,
+            link_latency: None,
         }
+    }
+
+    /// Enable only for a receiver that accepts TelemetryLinkLatency. Unsupported transports
+    /// keep the feature disabled; this does not change their heartbeat or RF behaviour.
+    pub fn with_link_latency(mut self, enabled: bool) -> Self {
+        let supported = self.transport.observe_pongs(enabled);
+        self.link_latency = (enabled && supported).then(LinkLatencyProbe::default);
+        self
     }
 
     pub fn run(&mut self) {
@@ -50,7 +106,12 @@ impl<T: NetworkTransport> TelemetryWorker<T> {
         loop {
             // Block for up to POLL_TIMEOUT waiting for an event.
             // On timeout we still run maintenance (heartbeat / reconnect).
-            match self.source.recv_timeout(POLL_TIMEOUT) {
+            let poll_timeout = if self.link_latency.as_ref().is_some_and(|p| p.pending.is_some()) {
+                LINK_LATENCY_POLL
+            } else {
+                POLL_TIMEOUT
+            };
+            match self.source.recv_timeout(poll_timeout) {
                 RecvEvent::Event(event) if is_local_only(&event) => {}
                 RecvEvent::Event(event) => {
                     tracing::debug!("telemetry event received: {:?}", event);
@@ -75,14 +136,8 @@ impl<T: NetworkTransport> TelemetryWorker<T> {
             }
 
             // Periodically retry connection when disconnected
-            if !self.connected {
-                let should_retry = match self.last_connect_attempt {
-                    Some(last) => last.elapsed() >= RECONNECT_DELAY,
-                    None => true,
-                };
-                if should_retry {
-                    self.try_connect();
-                }
+            if !self.connected && self.reconnect_due() {
+                self.try_connect();
             }
         }
 
@@ -90,20 +145,40 @@ impl<T: NetworkTransport> TelemetryWorker<T> {
         tracing::info!("Telemetry worker exiting");
     }
 
+    fn reconnect_due(&self) -> bool {
+        self.last_connect_attempt.is_none_or(|last| last.elapsed() >= RECONNECT_DELAY)
+    }
+
     fn forward_event(&mut self, event: &TelemetryEvent) {
         if !self.connected {
+            // Events keep arriving during an outage. They must not bypass reconnect backoff.
+            if !self.reconnect_due() {
+                return;
+            }
             self.try_connect();
             if !self.connected {
                 return;
             }
         }
 
+        // Queued state from before reconnect must not become fresh on the new connection.
+        // Accept state only from producers that read the current request generation.
+        if matches!(event,
+            TelemetryEvent::RadioStateSnapshot { generation, .. }
+            | TelemetryEvent::CellControlSnapshot { generation, .. }
+            | TelemetryEvent::SysResourceSnapshot { generation, .. }
+            | TelemetryEvent::SdrInventorySnapshot { generation, .. }
+            if *generation != self.radio_snapshot_generation
+        ) {
+            return;
+        }
+
         let codec = TelemetryCodecJson;
         let payload = codec.encode(event);
         if let Err(e) = self.transport.send_reliable(&payload) {
             tracing::warn!("Telemetry transport send failed: {}, will reconnect", e);
+            self.transport.disconnect();
             self.connected = false;
-            self.try_connect();
         }
     }
 
@@ -124,6 +199,10 @@ impl<T: NetworkTransport> TelemetryWorker<T> {
             );
         }
 
+        if self.transport.is_connected() {
+            self.drive_link_latency(Instant::now());
+        }
+
         // After receive_reliable, transport may have detected a timeout.
         // Note: we only log here; the run() loop handles the state transition
         // and reconnection to avoid conflicting with its own detection logic.
@@ -132,7 +211,51 @@ impl<T: NetworkTransport> TelemetryWorker<T> {
         }
     }
 
+    /// Measurements are emitted directly on the current connection, never via the MM queue.
+    fn drive_link_latency(&mut self, now: Instant) {
+        let Some(probe) = self.link_latency.as_mut() else {
+            return;
+        };
+        let mut result = None;
+        for pong in self.transport.take_pongs() {
+            if let Some(measured) = probe.observe(&pong.payload, pong.received_at) {
+                result = Some(measured);
+            }
+        }
+        if probe.expire(now) {
+            result = Some(None);
+        }
+        if let Some(rtt_ms) = result {
+            let event = TelemetryEvent::TelemetryLinkLatency {
+                rtt_ms,
+                source: LINK_LATENCY_SOURCE.into(),
+            };
+            if let Err(e) = self.transport.send_reliable(&TelemetryCodecJson.encode(&event)) {
+                tracing::warn!("Telemetry latency report failed: {e}");
+                self.transport.disconnect();
+                self.connected = false;
+                return;
+            }
+        }
+        if probe.due(now) {
+            let nonce: [u8; 16] = rand::random();
+            // Start immediately before the actual control-frame send, using a monotonic clock.
+            let sent_at = Instant::now();
+            if let Err(e) = self.transport.send_ping(&nonce) {
+                tracing::warn!("Telemetry latency Ping failed: {e}");
+                self.transport.disconnect();
+                self.connected = false;
+                return;
+            }
+            probe.last_probe_at = Some(sent_at);
+            probe.pending = Some((nonce, sent_at));
+        }
+    }
+
     fn try_connect(&mut self) {
+        if let Some(probe) = self.link_latency.as_mut() {
+            *probe = LinkLatencyProbe::default();
+        }
         self.last_connect_attempt = Some(Instant::now());
         match self.transport.connect() {
             Ok(()) => {
@@ -144,6 +267,9 @@ impl<T: NetworkTransport> TelemetryWorker<T> {
                 if let Err(e) = self.transport.send_reliable(&payload) {
                     tracing::warn!("Telemetry version announce failed: {}, will reconnect", e);
                     self.connected = false;
+                } else {
+                    self.radio_snapshot_generation = self.source.request_radio_snapshot();
+                    self.drive_link_latency(Instant::now());
                 }
             }
             Err(e) => {
@@ -184,6 +310,124 @@ mod tests {
     use crate::network::transports::mock::MockTransport;
     use crate::network::transports::quic::QuicTransport;
     use crate::network::transports::websocket::{WebSocketTransport, WebSocketTransportConfig};
+
+    #[test]
+    fn queued_events_cannot_bypass_reconnect_backoff() {
+        let (_, source) = telemetry_channel();
+        let mut worker = TelemetryWorker::new(source, MockTransport::new());
+        worker.last_connect_attempt = Some(Instant::now());
+        for _ in 0..4096 {
+            worker.forward_event(&TelemetryEvent::MsRegistration { issi: 1234 });
+        }
+        assert!(!worker.connected);
+        assert!(worker.transport.sent_payloads().is_empty());
+        worker.last_connect_attempt = Some(Instant::now() - RECONNECT_DELAY);
+        worker.forward_event(&TelemetryEvent::MsRegistration { issi: 1234 });
+        assert!(worker.connected);
+        assert_eq!(worker.transport.sent_payloads().len(), 2); // Version then the current event.
+    }
+
+    #[test]
+    fn radio_snapshot_is_requested_after_each_successful_connect() {
+        let (sink, source) = telemetry_channel();
+        let mut worker = TelemetryWorker::new(source, MockTransport::new());
+        worker.try_connect();
+        assert_eq!(sink.radio_snapshot_generation(), 1);
+        worker.transport.disconnect();
+        worker.try_connect();
+        assert_eq!(sink.radio_snapshot_generation(), 2);
+        assert_eq!(worker.transport.sent_payloads().len(), 2);
+        for payload in worker.transport.sent_payloads() {
+            assert!(matches!(
+                TelemetryCodecJson.decode(payload).unwrap(),
+                TelemetryEvent::StationVersion { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn radio_snapshot_queued_before_reconnect_is_not_forwarded_as_fresh() {
+        let (_, source) = telemetry_channel();
+        let mut worker = TelemetryWorker::new(source, MockTransport::new());
+        let snapshot = |generation| TelemetryEvent::RadioStateSnapshot {
+            cell: 0,
+            generation,
+            radios: vec![],
+        };
+        worker.try_connect();
+        worker.forward_event(&snapshot(0));
+        assert_eq!(worker.transport.sent_payloads().len(), 1); // StationVersion only.
+        worker.forward_event(&snapshot(1));
+        assert_eq!(worker.transport.sent_payloads().len(), 2);
+        worker.transport.disconnect();
+        worker.connected = false;
+        worker.last_connect_attempt = Some(Instant::now() - RECONNECT_DELAY);
+        worker.forward_event(&snapshot(1)); // Held old event itself triggers reconnect.
+        assert_eq!(worker.radio_snapshot_generation, 2);
+        assert_eq!(worker.transport.sent_payloads().len(), 3); // New StationVersion, no old snapshot.
+        worker.forward_event(&snapshot(2));
+        assert_eq!(worker.transport.sent_payloads().len(), 4);
+        let last = TelemetryCodecJson.decode(worker.transport.sent_payloads().last().unwrap()).unwrap();
+        assert!(matches!(last, TelemetryEvent::RadioStateSnapshot { generation: 2, .. }));
+    }
+
+    #[test]
+    fn control_snapshot_queued_before_reconnect_is_not_forwarded_as_fresh() {
+        let (_, source) = telemetry_channel();
+        let mut worker = TelemetryWorker::new(source, MockTransport::new());
+        let snapshot = |generation| TelemetryEvent::CellControlSnapshot {
+            cell: 1,
+            generation,
+            mcch_slots: vec![],
+        };
+        worker.try_connect();
+        worker.forward_event(&snapshot(0));
+        assert_eq!(worker.transport.sent_payloads().len(), 1);
+        worker.forward_event(&snapshot(1));
+        assert_eq!(worker.transport.sent_payloads().len(), 2);
+        worker.transport.disconnect();
+        worker.connected = false;
+        worker.last_connect_attempt = Some(Instant::now() - RECONNECT_DELAY);
+        worker.forward_event(&snapshot(1));
+        assert_eq!(worker.radio_snapshot_generation, 2);
+        assert_eq!(worker.transport.sent_payloads().len(), 3); // New version, no stale role report.
+        worker.forward_event(&snapshot(2));
+        let last = TelemetryCodecJson.decode(worker.transport.sent_payloads().last().unwrap()).unwrap();
+        assert!(matches!(
+            last,
+            TelemetryEvent::CellControlSnapshot {
+                cell: 1,
+                generation: 2,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn system_resource_snapshot_queued_before_reconnect_is_not_forwarded_as_fresh() {
+        let (_, source) = telemetry_channel();
+        let mut worker = TelemetryWorker::new(source, MockTransport::new());
+        let snapshot = |generation| TelemetryEvent::SysResourceSnapshot {
+            generation,
+            cpu_logical_cores: Some(4),
+            cpu_busy_percent: Some(25.0),
+            memory_total_bytes: Some(8192),
+            memory_available_bytes: Some(4096),
+            board_model: None,
+            memory_installed_bytes: None,
+        };
+        worker.try_connect();
+        worker.forward_event(&snapshot(1));
+        assert_eq!(worker.transport.sent_payloads().len(), 2);
+        worker.transport.disconnect();
+        worker.connected = false;
+        worker.last_connect_attempt = Some(Instant::now() - RECONNECT_DELAY);
+        worker.forward_event(&snapshot(1));
+        assert_eq!(worker.radio_snapshot_generation, 2);
+        assert_eq!(worker.transport.sent_payloads().len(), 3); // Version only; no stale resources.
+        worker.forward_event(&snapshot(2));
+        assert_eq!(worker.transport.sent_payloads().len(), 4);
+    }
 
     #[test]
     fn test_worker_forwards_events_and_exits() {
@@ -371,3 +615,7 @@ mod tests {
         assert!(result.is_err(), "connect without credentials to auth endpoint should fail");
     }
 }
+
+#[cfg(test)]
+#[path = "worker_latency_tests.rs"]
+mod latency_tests;

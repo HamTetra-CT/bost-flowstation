@@ -131,6 +131,11 @@ impl RxTxDevSoapySdr {
         Self::with_telemetry(cfg, None)
     }
 
+    /// Known public model of the open SDR, if available.
+    pub fn sdr_model(&self) -> Option<&'static str> {
+        self.sdr.as_ref().and_then(soapyio::SoapyIo::sdr_model)
+    }
+
     /// Construct with an attached telemetry sink so the TX DSP can stream
     /// live spectrum + constellation snapshots to the dashboard.
     ///

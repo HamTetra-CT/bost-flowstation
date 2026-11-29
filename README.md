@@ -316,6 +316,8 @@ The **Infrastructure** page (left menu) edits everything about moving between ce
 
 The registered-radios table shows every cell's radios with a C0/C1… badge, the Calls page includes calls on every cell, and telemetry carries each radio's cell (`MsCell` event).
 
+For an external monitoring service, see [Native telemetry integration](Docs/native-telemetry.md): endpoint configuration, authentication, TX/RX frequencies, timeslots, radio presence and call events.
+
 ### Known limits
 
 - The bit layout of the reselection parameters and the neighbour carrier extension follows our reading of EN 300 392-2; check a radio's field-test display if reselection misbehaves.

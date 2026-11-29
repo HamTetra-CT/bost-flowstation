@@ -28,6 +28,8 @@ pub struct RfStatus {
     pub state: RfState,
     pub detail: String,
     pub backend: String,
+    #[serde(skip)]
+    pub(crate) sdr_model: Option<&'static str>,
 }
 
 impl Default for RfStatus {
@@ -36,6 +38,7 @@ impl Default for RfStatus {
             state: RfState::Starting,
             detail: "RF not initialised yet".into(),
             backend: "unknown".into(),
+            sdr_model: None,
         }
     }
 }
@@ -44,6 +47,7 @@ static STATUS: RwLock<RfStatus> = RwLock::new(RfStatus {
     state: RfState::Starting,
     detail: String::new(),
     backend: String::new(),
+    sdr_model: None,
 });
 
 /// Status of the additional cells (multi-cell). The primary cell keeps using `STATUS`.
@@ -54,42 +58,39 @@ static EXTRA_CELLS: Mutex<BTreeMap<CellId, RfStatus>> = Mutex::new(BTreeMap::new
 static OTA_RF_OFF: AtomicBool = AtomicBool::new(false);
 
 /// Writes go to the status of the cell the calling thread runs (see [`crate::cell_context`]).
-fn write_status(state: RfState, detail: impl Into<String>, backend: impl Into<String>) {
+fn write_status(state: RfState, detail: impl Into<String>, backend: impl Into<String>, sdr_model: Option<&'static str>) {
     let cell = crate::cell_context::current();
+    let status = RfStatus {
+        state,
+        detail: detail.into(),
+        backend: backend.into(),
+        sdr_model,
+    };
     if !cell.is_primary() {
         if let Ok(mut g) = EXTRA_CELLS.lock() {
-            g.insert(
-                cell,
-                RfStatus {
-                    state,
-                    detail: detail.into(),
-                    backend: backend.into(),
-                },
-            );
+            g.insert(cell, status);
         }
         return;
     }
     if let Ok(mut g) = STATUS.write() {
-        g.state = state;
-        g.detail = detail.into();
-        g.backend = backend.into();
+        *g = status;
     }
 }
 
 pub fn set_starting(backend: &str) {
-    write_status(RfState::Starting, "Opening SDR…", backend);
+    write_status(RfState::Starting, "Opening SDR…", backend, None);
 }
 
-pub fn set_online(backend: &str, detail: impl Into<String>) {
-    write_status(RfState::Online, detail, backend);
+pub fn set_online(backend: &str, detail: impl Into<String>, sdr_model: Option<&'static str>) {
+    write_status(RfState::Online, detail, backend, sdr_model);
 }
 
 pub fn set_offline(detail: impl Into<String>) {
-    write_status(RfState::Offline, detail, "None");
+    write_status(RfState::Offline, detail, "None", None);
 }
 
 pub fn set_error(backend: &str, detail: impl Into<String>) {
-    write_status(RfState::Error, detail, backend);
+    write_status(RfState::Error, detail, backend, None);
 }
 
 /// Status of the primary cell.

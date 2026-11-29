@@ -16,6 +16,12 @@ pub struct CfgTelemetry {
     pub ca_cert: Option<String>,
     /// Optional (username, password) for HTTP Basic authentication
     pub credentials: Option<(String, String)>,
+    /// Opt-in radio and MCCH-role snapshots for receivers supporting both new variants.
+    pub radio_state_snapshot: bool,
+    /// Report station-measured WebSocket Ping/Pong RTT only to a compatible receiver.
+    pub report_link_latency: bool,
+    /// Export local CPU/RAM, host board and active SDR models to a compatible receiver.
+    pub report_system_resources: bool,
     /// Optional station name reported with the location (shown on the Brew server map)
     pub site_name: Option<String>,
     /// Optional station position (latitude, longitude) in decimal degrees, reported to the
@@ -38,6 +44,15 @@ pub struct CfgTelemetryDto {
     pub username: Option<String>,
     /// Optional password for HTTP Basic auth
     pub password: Option<String>,
+    /// Keep new snapshot events off for receivers that only implement older event variants.
+    #[serde(default)]
+    pub radio_state_snapshot: bool,
+    /// Report station-measured WebSocket Ping/Pong RTT only to a compatible receiver.
+    #[serde(default)]
+    pub report_link_latency: bool,
+    /// Export local CPU/RAM, host board and active SDR models to a compatible receiver.
+    #[serde(default)]
+    pub report_system_resources: bool,
     /// Optional station name reported with the location
     pub site_name: Option<String>,
     /// Optional station latitude, decimal degrees (-90..90)
@@ -81,6 +96,9 @@ pub fn apply_telemetry_patch(src: CfgTelemetryDto) -> Result<CfgTelemetry, Strin
     };
 
     Ok(CfgTelemetry {
+        radio_state_snapshot: src.radio_state_snapshot,
+        report_link_latency: src.report_link_latency,
+        report_system_resources: src.report_system_resources,
         site_name: src.site_name.filter(|n| !n.trim().is_empty()),
         site_location,
         host: src.host,
@@ -93,4 +111,37 @@ pub fn apply_telemetry_patch(src: CfgTelemetryDto) -> Result<CfgTelemetry, Strin
         },
         ca_cert,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_resources_requires_its_own_explicit_opt_in() {
+        let config =
+            apply_telemetry_patch(toml::from_str("host='telemetry.example.net'\nport=443\nreport_system_resources=true\n").unwrap())
+                .unwrap();
+        assert!(config.report_system_resources);
+        assert!(!config.radio_state_snapshot && !config.report_link_latency);
+    }
+
+    #[test]
+    fn link_latency_requires_a_separate_explicit_opt_in() {
+        let config =
+            apply_telemetry_patch(toml::from_str("host='telemetry.example.net'\nport=443\nreport_link_latency=true\n").unwrap()).unwrap();
+        assert!(config.report_link_latency);
+        assert!(!config.radio_state_snapshot);
+    }
+
+    #[test]
+    fn radio_state_snapshot_requires_explicit_opt_in() {
+        let base = "host = 'telemetry.example.net'\nport = 443\nuse_tls = true\n";
+        let default = apply_telemetry_patch(toml::from_str(base).unwrap()).unwrap();
+        assert!(!default.radio_state_snapshot);
+        assert!(!default.report_link_latency);
+        assert!(!default.report_system_resources);
+        let enabled = apply_telemetry_patch(toml::from_str(&format!("{base}radio_state_snapshot = true\n")).unwrap()).unwrap();
+        assert!(enabled.radio_state_snapshot);
+    }
 }

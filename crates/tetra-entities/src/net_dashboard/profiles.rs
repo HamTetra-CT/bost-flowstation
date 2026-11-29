@@ -1307,6 +1307,25 @@ main_carrier = 1_521   # underscore style kept
         assert_eq!(out, original, "re-render changed an unmodified file");
     }
 
+    #[test]
+    fn visual_save_preserves_native_radio_snapshot_opt_in_and_endpoint() {
+        let dir = tempfile_dir();
+        let cfg = dir.join("config.toml");
+        let original = format!(
+            "{}\n[telemetry]\nhost='telemetry.example.net'\nport=443\nuse_tls=true\nusername='station-example'\npassword='synthetic-test-only'\nradio_state_snapshot=true\nreport_link_latency=true\nreport_system_resources=true\n",
+            minimal_toml()
+        );
+        fs::write(&cfg, &original).unwrap();
+        let before: toml::Table = toml::from_str(&original).unwrap();
+        let mut visual = visual_config_from_toml(cfg.to_str().unwrap()).unwrap();
+        visual["brew"]["host"] = serde_json::json!("changed.example.test");
+        assert!(visual.get("telemetry").is_none());
+        write_visual_config(cfg.to_str().unwrap(), &visual).unwrap();
+        let after: toml::Table = toml::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(before.get("telemetry"), after.get("telemetry"));
+        assert_eq!(after["brew"]["host"].as_str(), Some("changed.example.test"));
+    }
+
     fn minimal_toml() -> String {
         r#"
 config_version = "0.6"

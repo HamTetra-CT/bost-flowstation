@@ -15,7 +15,7 @@ use base64::Engine as _;
 use tetra_config::bluestation::SecretField;
 use tungstenite::{Connector, Message, WebSocket, stream::MaybeTlsStream};
 
-use super::{NetworkAddress, NetworkError, NetworkMessage, NetworkTransport};
+use super::{NetworkAddress, NetworkError, NetworkMessage, NetworkPong, NetworkTransport};
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -358,6 +358,8 @@ pub struct WebSocketTransport {
     server_brew_version: u8,
     /// Brew extensions offered by the server in the last WebSocket upgrade response
     server_brew_extensions: Vec<String>,
+    observe_pongs: bool,
+    observed_pongs: Vec<NetworkPong>,
 }
 
 impl WebSocketTransport {
@@ -373,6 +375,8 @@ impl WebSocketTransport {
             ping_seq: 0,
             server_brew_version: 0,
             server_brew_extensions: Vec::new(),
+            observe_pongs: false,
+            observed_pongs: Vec::new(),
         }
     }
 
@@ -503,8 +507,9 @@ impl WebSocketTransport {
 
 impl NetworkTransport for WebSocketTransport {
     fn connect(&mut self) -> Result<(), NetworkError> {
-        // Drop any existing connection
+        // Drop any existing connection and its pending control-frame observations.
         self.ws = None;
+        self.observed_pongs.clear();
 
         let scheme = if self.config.use_tls { "wss" } else { "ws" };
         tracing::debug!(
@@ -719,6 +724,12 @@ impl NetworkTransport for WebSocketTransport {
                 Ok(Message::Pong(payload)) => {
                     let rx_at = Instant::now();
                     self.last_activity_at = rx_at;
+                    if self.observe_pongs && self.observed_pongs.len() < MAX_FRAMES_PER_RECEIVE {
+                        self.observed_pongs.push(NetworkPong {
+                            payload: payload.to_vec(),
+                            received_at: rx_at,
+                        });
+                    }
                     if payload.len() == 8 {
                         let mut buf = [0u8; 8];
                         buf.copy_from_slice(&payload[..8]);
@@ -792,10 +803,30 @@ impl NetworkTransport for WebSocketTransport {
             let _ = ws.close(None);
         }
         self.ws = None;
+        self.observed_pongs.clear();
     }
 
     fn is_connected(&self) -> bool {
         self.ws.is_some()
+    }
+
+    fn observe_pongs(&mut self, enabled: bool) -> bool {
+        self.observe_pongs = enabled;
+        self.observed_pongs.clear();
+        true
+    }
+
+    fn send_ping(&mut self, payload: &[u8]) -> Result<(), NetworkError> {
+        if payload.len() > 125 {
+            return Err(NetworkError::SendFailed("WebSocket Ping payload exceeds 125 bytes".into()));
+        }
+        let ws = self.ws.as_mut().ok_or_else(|| NetworkError::SendFailed("not connected".into()))?;
+        ws.send(Message::Ping(payload.to_vec()))
+            .map_err(|e| NetworkError::SendFailed(format!("WebSocket Ping failed: {e}")))
+    }
+
+    fn take_pongs(&mut self) -> Vec<NetworkPong> {
+        std::mem::take(&mut self.observed_pongs)
     }
 
     fn server_brew_version(&self) -> u8 {

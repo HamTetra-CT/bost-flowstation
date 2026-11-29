@@ -11,7 +11,7 @@ use tetra_core::CellId;
 use crate::net_telemetry::{
     TelemetryEvent,
     channel::TelemetrySink,
-    events::{CellCarrierInfo, CellInfo},
+    events::{CellCarrierInfo, CellInfo, SdrInventoryCell},
 };
 
 /// One cell's settings and live state, for the dashboard "Cells" card and telemetry.
@@ -61,6 +61,10 @@ fn shared_with(devices: &[(u8, Option<String>)], id: u8) -> Vec<u8> {
 /// Every running cell, primary first.
 pub fn cell_infos(primary: &SharedConfig) -> Vec<CellInfo> {
     let rf = crate::rf_status::get_all();
+    cell_infos_with_rf(primary, &rf)
+}
+
+fn cell_infos_with_rf(primary: &SharedConfig, rf: &[(CellId, crate::rf_status::RfStatus)]) -> Vec<CellInfo> {
     let rf_of = |id: CellId| rf.iter().find(|(c, _)| *c == id).map(|(_, s)| s);
     let mut cells = vec![cell_info(CellId::PRIMARY, primary, rf_of(CellId::PRIMARY))];
     for (id, cfg) in crate::net_site::extra_cells() {
@@ -112,10 +116,30 @@ pub fn spawn_cells_telemetry(sink: TelemetrySink, primary: SharedConfig) {
     let spawned = std::thread::Builder::new().name("cells-telemetry".into()).spawn(move || {
         let mut last_site: Option<((Option<String>, f64, f64), std::time::Instant)> = None;
         loop {
+            let generation = sink.radio_snapshot_generation();
+            let rf = crate::rf_status::get_all();
+            let cells = cell_infos_with_rf(&primary, &rf);
+            let inventory = primary
+                .config()
+                .telemetry
+                .as_ref()
+                .is_some_and(|cfg| cfg.report_system_resources)
+                .then(|| {
+                    // The OTA request drops shared devices as well as dedicated ones. A
+                    // remaining cell view may still have an Online status from before OTA.
+                    if crate::rf_status::ota_rf_off_requested() {
+                        Vec::new()
+                    } else {
+                        sdr_inventory(&cells, &rf)
+                    }
+                });
             sink.send(TelemetryEvent::CellsSnapshot {
                 site_linked: primary.config().is_site_linked(),
-                cells: cell_infos(&primary),
+                cells,
             });
+            if let Some(cells) = inventory {
+                sink.send(TelemetryEvent::SdrInventorySnapshot { generation, cells });
+            }
             // Config is read each round so an edit is picked up; unset/(0,0) sends nothing. Sent
             // when it changes and re-sent every SITE_LOCATION_RESEND in case the server missed it.
             let site = primary.config().telemetry.as_ref().and_then(|t| t.site_location.map(|(lat, lon)| (t.site_name.clone(), lat, lon)));
@@ -135,6 +159,13 @@ pub fn spawn_cells_telemetry(sink: TelemetrySink, primary: SharedConfig) {
     if let Err(e) = spawned {
         tracing::warn!("cells telemetry thread not started: {e}");
     }
+}
+
+fn sdr_inventory(cells: &[CellInfo], rf: &[(CellId, crate::rf_status::RfStatus)]) -> Vec<SdrInventoryCell> {
+    rf.iter()
+        .filter(|(id, status)| status.state == crate::rf_status::RfState::Online && cells.iter().any(|cell| cell.id == id.0))
+        .filter_map(|(id, status)| Some(SdrInventoryCell { cell: id.0, model: status.sdr_model?.into() }))
+        .collect()
 }
 
 const CELLS_SNAPSHOT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
@@ -507,6 +538,24 @@ duplex_spacing = 4
 reverse_operation = false
 location_area = 1
 "#;
+
+    #[test]
+    fn sdr_inventory_only_lists_online_cells_with_a_known_open_model() {
+        use crate::rf_status::{RfState, RfStatus};
+        let cfg = SharedConfig::try_from_parts(parsing::from_toml_str(BASE).unwrap(), None).unwrap();
+        let cells = [0, 1, 2].map(|id| cell_info(CellId(id), &cfg, None));
+        let status = |state, sdr_model| RfStatus { state, sdr_model, ..RfStatus::default() };
+        let rf = [
+            (CellId(0), status(RfState::Online, Some("SXceiver"))),
+            (CellId(1), status(RfState::Offline, Some("µCell BB"))),
+            (CellId(2), status(RfState::Online, None)),
+            (CellId(3), status(RfState::Online, Some("USRP B210"))),
+        ];
+        let inventory = sdr_inventory(&cells, &rf);
+        assert_eq!(inventory.len(), 1);
+        assert_eq!(inventory[0].cell, 0);
+        assert_eq!(inventory[0].model, "SXceiver");
+    }
 
     #[test]
     fn security_summary_names_class_and_tea() {

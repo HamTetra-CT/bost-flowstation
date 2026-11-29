@@ -534,6 +534,12 @@ impl BsChannelScheduler {
         });
     }
 
+    /// Explicit control-slot role used by both AACH generation and telemetry. A secondary
+    /// carrier may use TS1 for traffic and must not be reported as carrying an MCCH.
+    pub fn mcch_timeslot(&self) -> Option<u8> {
+        self.allow_common_control_aach().then_some(1)
+    }
+
     /// Enter/leave hangtime for an assigned traffic timeslot.
     pub fn set_hangtime(&mut self, ts: u8, active: bool) {
         if !(1..=4).contains(&ts) {
@@ -2089,7 +2095,7 @@ impl BsChannelScheduler {
 
             match ts.t {
                 1 => {
-                    if self.allow_common_control_aach() {
+                    if self.mcch_timeslot() == Some(ts.t) {
                         // TS1 (MCCH) DL is always CommonControl — that doesn't
                         // change for individual reservations.
                         aach.dl_usage = AccessAssignDlUsage::CommonControl;
@@ -2703,6 +2709,7 @@ mod tests {
     #[test]
     fn test_secondary_ts1_aach_is_not_common_control_common_only() {
         let mut sched = get_testing_secondary_scheduler();
+        assert_eq!(sched.mcch_timeslot(), None);
         sched.set_dl_time(TdmaTime { t: 4, f: 1, m: 1, h: 0 });
 
         let slot = sched.finalize_secondary_ts_for_tick().expect("secondary should emit");
@@ -2716,6 +2723,7 @@ mod tests {
     #[test]
     fn test_primary_ts1_aach_remains_common_control_common_only() {
         let mut sched = get_testing_slotter();
+        assert_eq!(sched.mcch_timeslot(), Some(1));
         sched.set_dl_time(TdmaTime { t: 4, f: 1, m: 1, h: 0 });
 
         let slot = sched.finalize_ts_for_tick();

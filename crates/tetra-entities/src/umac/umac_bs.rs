@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use tetra_config::bluestation::SharedConfig;
 use tetra_core::freqs::FreqInfo;
@@ -73,6 +74,10 @@ pub struct UmacBs {
     /// has had a scheduler turn to leave the BS.
     pending_circuit_closes: HashMap<(u16, u8), PendingCircuitClose>,
     telemetry: Option<TelemetrySink>,
+    /// Opt-in control-role snapshots are read and emitted only on UMAC's owner thread.
+    control_snapshots_enabled: bool,
+    control_snapshot_last_emit: Option<Instant>,
+    control_snapshot_request_generation: u64,
     /// Air interface encryption (class 2), shared with the schedulers; `None` = clear cell.
     cipher: Option<std::sync::Arc<crate::aie::cipher::CellCipher>>,
     /// Radios already reported to telemetry as encrypting (first encrypted uplink PDU seen).
@@ -107,6 +112,7 @@ struct PendingStch {
 impl UmacBs {
     pub fn new(config: SharedConfig, telemetry: Option<TelemetrySink>) -> Self {
         let c = config.config();
+        let control_snapshots_enabled = c.telemetry.as_ref().is_some_and(|t| t.radio_state_snapshot);
         let scrambling_code = scrambler::tetra_scramb_get_init(c.net.mcc, c.net.mnc, c.cell.colour_code);
         let system_wide_services = Self::get_system_wide_services_state(&config);
         let precomps = Self::generate_precomps(&config);
@@ -142,8 +148,50 @@ impl UmacBs {
             ul_signal_owner: HashMap::new(),
             pending_circuit_closes: HashMap::new(),
             telemetry,
+            control_snapshots_enabled,
+            control_snapshot_last_emit: None,
+            control_snapshot_request_generation: 0,
             encrypting_reported: std::collections::HashSet::new(),
         }
+    }
+
+    /// Read the actual scheduler roles after a UMAC tick, not configuration-derived slot
+    /// assumptions or a cross-thread cache. This reports control roles, not emitted RF power.
+    fn publish_control_snapshot(&mut self, now: Instant) {
+        if !self.control_snapshots_enabled {
+            return;
+        }
+        let Some(sink) = &self.telemetry else {
+            return;
+        };
+        let generation = sink.radio_snapshot_generation();
+        let interval = if generation != self.control_snapshot_request_generation {
+            Duration::from_millis(200)
+        } else {
+            Duration::from_secs(5)
+        };
+        if self
+            .control_snapshot_last_emit
+            .is_some_and(|last| now.saturating_duration_since(last) < interval)
+        {
+            return;
+        }
+        let mcch_slots = std::iter::once(&self.channel_scheduler)
+            .chain(self.secondary_channel_schedulers.iter())
+            .filter_map(|scheduler| {
+                scheduler.mcch_timeslot().map(|ts| crate::net_telemetry::events::McchSlotInfo {
+                    carrier_num: scheduler.carrier_num(),
+                    ts,
+                })
+            })
+            .collect();
+        sink.send(TelemetryEvent::CellControlSnapshot {
+            cell: self.config.config().cell_id.0,
+            generation,
+            mcch_slots,
+        });
+        self.control_snapshot_last_emit = Some(now);
+        self.control_snapshot_request_generation = generation;
     }
 
     /// Replaces the cell's encryption context on UMAC and every scheduler. `new` sets it from the
@@ -2639,6 +2687,7 @@ impl TetraEntityTrait for UmacBs {
     }
 
     fn set_config(&mut self, config: SharedConfig) {
+        self.control_snapshots_enabled = config.config().telemetry.as_ref().is_some_and(|t| t.radio_state_snapshot);
         self.config = config;
     }
 
@@ -2724,6 +2773,7 @@ impl TetraEntityTrait for UmacBs {
         queue.push_back(s);
 
         self.process_pending_circuit_closes();
+        self.publish_control_snapshot(Instant::now());
     }
 }
 
@@ -2755,3 +2805,7 @@ fn pack_ul_acelp_bits(bits: &[u8]) -> Option<Vec<u8>> {
     }
     Some(out)
 }
+
+#[cfg(test)]
+#[path = "control_snapshot_tests.rs"]
+mod control_snapshot_tests;

@@ -418,6 +418,7 @@ mod tests {
         assert_eq!(normal.stage, OtaStage::Download, "the normal OTA sets its stages itself");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn installer_gets_the_source_runs_as_a_normal_task_and_reports_stages() {
         let dir = std::env::temp_dir().join(format!("ota-live-{}", std::process::id()));
