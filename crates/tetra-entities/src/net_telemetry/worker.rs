@@ -11,8 +11,9 @@
 use std::time::{Duration, Instant};
 
 use crate::{
+    live_link::LiveLink,
     net_telemetry::{
-        channel::{RecvEvent, TelemetrySource},
+        channel::{RecvEvent, TELEMETRY_QUEUE_CAP, TelemetrySource},
         codec::TelemetryCodecJson,
         events::{CellRfEvent, TelemetryEvent},
     },
@@ -70,6 +71,13 @@ impl LinkLatencyProbe {
     }
 }
 
+/// Política aplicada juntamente com o transporte da mesma revisão da configuração.
+#[derive(Clone, Copy, Default)]
+pub struct TelemetryOptions {
+    pub report_link_latency: bool,
+    pub automatic_hamtetra: bool,
+}
+
 pub struct TelemetryWorker<T: NetworkTransport> {
     source: TelemetrySource,
     transport: T,
@@ -78,6 +86,10 @@ pub struct TelemetryWorker<T: NetworkTransport> {
     radio_snapshot_generation: u64,
     link_latency: Option<LinkLatencyProbe>,
     hamtetra_monitoring: bool,
+    /// Follows the `[telemetry]` section at run time (see [`LiveLink`]).
+    live: Option<LiveLink<(T, TelemetryOptions)>>,
+    /// False while no `[telemetry]` section is configured: events are dropped, nothing connects.
+    enabled: bool,
 }
 
 impl<T: NetworkTransport> TelemetryWorker<T> {
@@ -90,15 +102,61 @@ impl<T: NetworkTransport> TelemetryWorker<T> {
             radio_snapshot_generation: 0,
             link_latency: None,
             hamtetra_monitoring: false,
+            live: None,
+            enabled: true,
         }
+    }
+
+    /// Follow the configuration: reconnect with new settings, or stop sending when removed.
+    /// `enabled` is whether the link is configured now.
+    pub fn with_live(mut self, live: LiveLink<(T, TelemetryOptions)>, enabled: bool) -> Self {
+        self.live = Some(live);
+        self.enabled = enabled;
+        self
+    }
+
+    fn apply_live(&mut self) -> bool {
+        let Some(change) = self.live.as_mut().and_then(LiveLink::poll) else {
+            return false;
+        };
+        self.transport.disconnect();
+        // Eventos já na fila foram gerados para a ligação anterior. Limitar a
+        // limpeza à capacidade da fila para que uma origem ativa não bloqueie a troca.
+        for _ in 0..TELEMETRY_QUEUE_CAP {
+            if self.source.try_recv().is_none() {
+                break;
+            }
+        }
+        self.connected = false;
+        self.last_connect_attempt = None;
+        match change {
+            Some((transport, options)) => {
+                tracing::info!("Telemetry: configuration changed, reconnecting");
+                self.transport = transport;
+                self.hamtetra_monitoring = options.automatic_hamtetra;
+                self.set_link_latency(options.report_link_latency);
+                self.enabled = true;
+            }
+            None => {
+                tracing::info!("Telemetry: removed from the configuration, link closed");
+                self.enabled = false;
+                self.hamtetra_monitoring = false;
+                self.link_latency = None;
+            }
+        }
+        true
     }
 
     /// Enable only for a receiver that accepts TelemetryLinkLatency. Unsupported transports
     /// keep the feature disabled; this does not change their heartbeat or RF behaviour.
     pub fn with_link_latency(mut self, enabled: bool) -> Self {
+        self.set_link_latency(enabled);
+        self
+    }
+
+    fn set_link_latency(&mut self, enabled: bool) {
         let supported = self.transport.observe_pongs(enabled);
         self.link_latency = (enabled && supported).then(LinkLatencyProbe::default);
-        self
     }
 
     /// Limita a configuração automática aos dados usados pelo painel do HamTetra.
@@ -109,7 +167,10 @@ impl<T: NetworkTransport> TelemetryWorker<T> {
 
     pub fn run(&mut self) {
         tracing::debug!("Telemetry worker started");
-        self.try_connect();
+        self.apply_live();
+        if self.enabled {
+            self.try_connect();
+        }
 
         loop {
             // Block for up to POLL_TIMEOUT waiting for an event.
@@ -119,8 +180,11 @@ impl<T: NetworkTransport> TelemetryWorker<T> {
             } else {
                 POLL_TIMEOUT
             };
-            match self.source.recv_timeout(poll_timeout) {
-                RecvEvent::Event(event) => self.forward_queued_event(event),
+            let received = self.source.recv_timeout(poll_timeout);
+            let changed = self.apply_live();
+            match received {
+                RecvEvent::Event(event) if !changed => self.forward_queued_event(event),
+                RecvEvent::Event(_) => {}
                 RecvEvent::Timeout => {
                     // No event — fall through to heartbeat maintenance
                 }
@@ -130,6 +194,9 @@ impl<T: NetworkTransport> TelemetryWorker<T> {
                 }
             }
 
+            if !self.enabled {
+                continue;
+            }
             // Drive transport heartbeat: receive_reliable() sends pings and checks timeouts
             self.drive_heartbeat();
 
@@ -154,7 +221,7 @@ impl<T: NetworkTransport> TelemetryWorker<T> {
     }
 
     fn forward_queued_event(&mut self, mut event: TelemetryEvent) {
-        if is_local_only(&event) || (self.hamtetra_monitoring && !prepare_hamtetra_event(&mut event)) {
+        if !self.enabled || is_local_only(&event) || (self.hamtetra_monitoring && !prepare_hamtetra_event(&mut event)) {
             return;
         }
         tracing::debug!("telemetry event received: {:?}", event);
@@ -441,6 +508,77 @@ mod tests {
             assert_eq!(cell["device"].is_null(), automatic);
             assert_eq!(cell["rf_detail"].is_null(), automatic);
         }
+    }
+
+    #[test]
+    fn live_link_replaces_endpoint_and_privacy_policy_together() {
+        use tetra_config::bluestation::{SharedConfig, debug_with_secrets, parsing};
+
+        let config = |telemetry: &str| {
+            parsing::from_toml_str(&format!(
+                "{}\n[brew]\nhost='core.hamtetra.pt'\ntls=true\nusername=1000001\npassword='test'\n{}",
+                include_str!("../../../../example_config/config.toml"),
+                telemetry
+            ))
+            .unwrap()
+        };
+        let manual = "[telemetry]\nhost='manual.example'\nport=443\nuse_tls=true\n";
+        let shared = SharedConfig::from_parts(config(manual), None);
+        let live = LiveLink::new(
+            shared.clone(),
+            |cfg| debug_with_secrets(&cfg.telemetry),
+            Box::new(|cfg| {
+                let t = cfg.telemetry.as_ref()?;
+                let transport = MockTransport::new().with_brew_extensions(&[t.host.as_str()]);
+                Some((
+                    transport,
+                    TelemetryOptions {
+                        report_link_latency: t.report_link_latency,
+                        automatic_hamtetra: t.automatic_hamtetra,
+                    },
+                ))
+            }),
+        );
+        let (sink, source) = telemetry_channel();
+        let mut worker = TelemetryWorker::new(source, MockTransport::new().with_brew_extensions(&["manual.example"])).with_live(live, true);
+        let site = || TelemetryEvent::SiteLocation {
+            name: None,
+            lat: 38.8,
+            lon: -9.1,
+        };
+        worker.forward_queued_event(site());
+        assert_eq!(worker.transport.sent_payloads().len(), 2);
+        sink.send(site());
+
+        shared.replace_config(config("")).unwrap();
+        assert!(worker.apply_live());
+        assert!(worker.hamtetra_monitoring);
+        assert_eq!(worker.transport.server_brew_extensions(), ["core.hamtetra.pt"]);
+        assert!(
+            worker.source.try_recv().is_none(),
+            "the former endpoint's queue must not cross to the new one"
+        );
+        worker.forward_queued_event(site());
+        assert!(
+            worker.transport.sent_payloads().is_empty(),
+            "the automatic receiver must not receive the site location"
+        );
+        worker.forward_queued_event(TelemetryEvent::MsRegistration { issi: 2680001 });
+        assert_eq!(worker.transport.sent_payloads().len(), 2); // Version then registration.
+
+        shared.replace_config(config("[telemetry]\nenabled=false\n")).unwrap();
+        assert!(worker.apply_live());
+        let snapshot = sink.radio_snapshot_generation();
+        worker.forward_queued_event(TelemetryEvent::MsRegistration { issi: 2680002 });
+        assert!(!worker.enabled && !worker.connected && !worker.transport.is_connected());
+        assert_eq!(sink.radio_snapshot_generation(), snapshot);
+
+        shared.replace_config(config(manual)).unwrap();
+        assert!(worker.apply_live());
+        assert!(!worker.hamtetra_monitoring);
+        assert_eq!(worker.transport.server_brew_extensions(), ["manual.example"]);
+        worker.forward_queued_event(site());
+        assert_eq!(worker.transport.sent_payloads().len(), 2);
     }
 
     #[test]
