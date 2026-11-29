@@ -10,6 +10,22 @@
 
 </div>
 
+## Canal OTA HamTetra-CT
+
+A [HamTetra-CT](https://hamtetra.pt/) mantém este canal com base no [Bost FlowStation de Aitor, EA4HBL](https://github.com/Aitorrio/bost-flowstation), por sua vez baseado no FlowStation de Razvan Zeces, YO6RZV. O histórico e a licença Apache 2.0 acompanham o código.
+
+Num Bost FlowStation que já disponibilize **Custom git URL**, abre **Sistema → Atualizar** e usa estes valores.
+
+| Campo | Valor |
+| --- | --- |
+| Canal OTA | Custom git URL |
+| Git URL | `https://github.com/HamTetra-CT/bost-flowstation.git` |
+| Branch | `bost-stable` |
+
+Escolhe **Procurar atualizações**, revê a versão proposta e confirma a atualização. O painel compila o código da branch e reinicia o serviço da estação. Para voltar às atualizações oficiais do Aitor, escolhe **Estável (main)**.
+
+A primeira versão do canal parte do Bost v0.6.8 e inclui [a validação dos módulos SoapySDR µCell BB e SXceiver](https://github.com/Aitorrio/bost-flowstation/pull/106). O ensaio em Raspberry Pi ARM64 validou a compilação e as duas configurações. A validação de emissão e receção com uma placa µCell BB física está pendente.
+
 ## What is Bost FlowStation?
 
 **Bost FlowStation** is a fork of [FlowStation](https://github.com/razvanzeces/flowstation) focused on **easy Raspberry Pi installs** and **day-to-day operation from the web dashboard** — without living in SSH and `config.toml`.
