@@ -87,7 +87,20 @@ impl CcBsSubentity {
             return;
         }
 
-        let communication = CommunicationType::try_from(call.communication as u64).unwrap_or(CommunicationType::P2p);
+        // This is the individual-call route. Neither a group mode nor an
+        // unknown wire value may turn into a directed radio setup.
+        let Ok(communication @ CommunicationType::P2p) = CommunicationType::try_from(call.communication as u64) else {
+            queue.push_back(SapMsg {
+                sap: Sap::Control,
+                src: TetraEntity::Cmce,
+                dest: network_entity,
+                msg: SapMsgInner::CmceCallControl(CallControl::NetworkCircuitSetupReject {
+                    brew_uuid,
+                    cause: DisconnectCause::IncompatibleTrafficCase.into_raw() as u8,
+                }),
+            });
+            return;
+        };
         // Ambience listening: requested in-band by the console's service byte, or armed by the
         // control-channel AmbienceListen command. The radio is set up directly (no hook
         // signalling), simplex, with the floor, so it answers and transmits on its own.
@@ -896,7 +909,7 @@ impl CcBsSubentity {
         // inbound predicate which — unlike is_brew_gssi_routable — must NOT apply the
         // outbound whitelist (see brew_routable::is_network_group_inbound_allowed).
         // LST Dispatch (no Brew) is also admitted so the local console can TX on cell GSSIs.
-        if !brew::is_network_group_inbound_allowed(&self.config, dest_gssi) {
+        if !(1..=0xff_fffe).contains(&dest_gssi) || !brew::is_network_group_inbound_allowed(&self.config, dest_gssi) {
             tracing::info!(
                 "CMCE: ignoring network call start uuid={} gssi={} (inbound not allowed)",
                 brew_uuid,

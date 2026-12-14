@@ -63,6 +63,10 @@ fn register_subscriber(test: &mut ComponentTest, issi: u32, gssi: u32) {
 
 /// Helper: build a U-SETUP SAP message for a group call.
 fn build_u_setup_msg(calling_issi: u32, dest_gssi: u32) -> SapMsg {
+    group_request(calling_issi, dest_gssi, CommunicationType::P2Mp)
+}
+
+fn group_request(calling_issi: u32, dest_gssi: u32, communication_type: CommunicationType) -> SapMsg {
     let u_setup = USetup {
         area_selection: 0,
         hook_method_selection: false,
@@ -70,7 +74,7 @@ fn build_u_setup_msg(calling_issi: u32, dest_gssi: u32) -> SapMsg {
         basic_service_information: BasicServiceInformation {
             circuit_mode_type: CircuitModeType::TchS,
             encryption_flag: false,
-            communication_type: CommunicationType::P2Mp,
+            communication_type,
             slots_per_frame: None,
             speech_service: Some(0),
         },
@@ -328,6 +332,16 @@ fn build_u_disconnect_msg(sender_issi: u32, call_id: u16) -> SapMsg {
 /// Helper: build a U-CALL RESTORE for `call_id`, optionally asking for the floor ("request to
 /// transmit/send data" 0 asks to transmit, 1 lets another MS transmit, table 14.74).
 fn build_u_call_restore_msg(sender_issi: u32, call_id: u16, other_party_ssi: u32, request_to_transmit: bool) -> SapMsg {
+    restore_request(sender_issi, call_id, other_party_ssi, request_to_transmit, None)
+}
+
+fn restore_request(
+    sender_issi: u32,
+    call_id: u16,
+    other_party_ssi: u32,
+    request_to_transmit: bool,
+    communication_type: Option<CommunicationType>,
+) -> SapMsg {
     let u_call_restore = UCallRestore {
         call_identifier: call_id,
         request_to_transmit_send_data: !request_to_transmit,
@@ -335,7 +349,13 @@ fn build_u_call_restore_msg(sender_issi: u32, call_id: u16, other_party_ssi: u32
         other_party_short_number_address: None,
         other_party_ssi: Some(other_party_ssi as u64),
         other_party_extension: None,
-        basic_service_information: None,
+        basic_service_information: communication_type.map(|communication_type| BasicServiceInformation {
+            circuit_mode_type: CircuitModeType::TchS,
+            encryption_flag: false,
+            communication_type,
+            slots_per_frame: None,
+            speech_service: Some(0),
+        }),
         facility: None,
         dm_ms_address: None,
         proprietary: None,
@@ -5362,4 +5382,142 @@ fn test_local_talker_after_network_over_gets_local_loopback() {
         )
     });
     assert!(loopback_at.is_some(), "the local talker's floor grant hands the downlink back to the local loopback");
+}
+
+fn voice_guard_stack() -> ComponentTest {
+    let mut test = ComponentTest::new(StackMode::Bs, Some(TdmaTime { h: 0, m: 1, f: 1, t: 1 }));
+    test.populate_entities(
+        vec![TetraEntity::Cmce],
+        vec![TetraEntity::Mle, TetraEntity::Umac, TetraEntity::Brew, TetraEntity::Mm],
+    );
+    register_subscriber(&mut test, TEST_ISSI, TEST_GSSI);
+    test
+}
+
+#[test]
+fn voice_guard_rejects_unsupported_u_setup_before_grant_or_downlink() {
+    for (mode, group) in [
+        (CommunicationType::P2MpAcked, TEST_GSSI),
+        (CommunicationType::Broadcast, TEST_GSSI),
+        (CommunicationType::P2Mp, 0xff_ffff),
+    ] {
+        let mut test = voice_guard_stack();
+        test.submit_message(group_request(TEST_ISSI, group, mode));
+        test.run_stack(Some(1));
+        let msgs = test.dump_sinks();
+        assert_eq!(count_d_setups(&msgs), 0);
+        assert!(msgs.iter().all(|m| m.dest != TetraEntity::Umac && m.dest != TetraEntity::Brew));
+        let (mut sdu, _) = find_lcmc_req(&msgs, TEST_ISSI, CmcePduTypeDl::DRelease).expect("directed refusal");
+        assert_eq!(DRelease::from_bitbuf(&mut sdu).unwrap().disconnect_cause, DisconnectCause::IncompatibleTrafficCase);
+        test.submit_message(build_u_setup_msg(TEST_ISSI, TEST_GSSI));
+        test.run_stack(Some(1));
+        assert!(count_d_setups(&test.dump_sinks()) > 0, "ordinary voice still works");
+    }
+}
+
+#[test]
+fn voice_guard_refuses_to_restore_special_modes_into_an_ordinary_group() {
+    for mode in [CommunicationType::P2MpAcked, CommunicationType::Broadcast] {
+        let mut test = voice_guard_stack();
+        test.submit_message(build_u_setup_msg(TEST_ISSI, TEST_GSSI));
+        test.run_stack(Some(1));
+        let call_id = first_d_setup_call_id(&test.dump_sinks(), TEST_GSSI);
+        let mover = TEST_ISSI + 1;
+        test.submit_message(restore_request(mover, call_id, TEST_GSSI, false, Some(mode)));
+        test.run_stack(Some(1));
+        let msgs = test.dump_sinks();
+        assert!(find_lcmc_req(&msgs, mover, CmcePduTypeDl::DCallRestore).is_none());
+        assert!(find_lcmc_req(&msgs, mover, CmcePduTypeDl::DRelease).is_some());
+        assert!(find_lcmc_req(&msgs, TEST_GSSI, CmcePduTypeDl::DRelease).is_none());
+        assert!(msgs.iter().all(|m| m.dest != TetraEntity::Umac && m.dest != TetraEntity::Brew));
+    }
+}
+
+#[test]
+fn voice_guard_keeps_group_modes_and_invalid_values_out_of_individual_setup() {
+    for communication in [1, 2, 3, 255] {
+        let mut test = voice_guard_stack();
+        test.config.state_write().subscribers.register(TEST_ISSI);
+        let brew_uuid = uuid::Uuid::new_v4();
+        test.submit_message(SapMsg {
+            sap: Sap::Control,
+            src: TetraEntity::Brew,
+            dest: TetraEntity::Cmce,
+            msg: SapMsgInner::CmceCallControl(CallControl::NetworkCircuitSetupRequest {
+                brew_uuid,
+                call: NetworkCircuitCall {
+                    source_issi: TEST_ISSI + 1,
+                    destination: TEST_ISSI,
+                    number: String::new(),
+                    priority: 1,
+                    service: 0,
+                    mode: 0,
+                    duplex: 0,
+                    method: 0,
+                    communication,
+                    grant: 0,
+                    permission: 0,
+                    timeout: 0,
+                    ownership: 0,
+                    queued: 0,
+                },
+            }),
+        });
+        test.run_stack(Some(1));
+        let msgs = test.dump_sinks();
+        assert_eq!(count_d_setups(&msgs), 0);
+        assert!(msgs.iter().all(|m| m.dest != TetraEntity::Umac));
+        assert!(msgs.iter().any(|m| matches!(&m.msg,
+            SapMsgInner::CmceCallControl(CallControl::NetworkCircuitSetupReject {brew_uuid: id, cause})
+                if *id == brew_uuid && *cause == DisconnectCause::IncompatibleTrafficCase.into_raw() as u8
+        )));
+    }
+}
+
+fn voice_guard_info(sender: u32, call_identifier: u16, poll_response: bool, modify: Option<u64>) -> SapMsg {
+    let mut bits = BitBuffer::new_autoexpand(80);
+    tetra_pdus::cmce::pdus::u_info::UInfo {
+        call_identifier,
+        poll_response,
+        modify,
+        dtmf: None,
+        facility: None,
+        proprietary: None,
+    }
+    .to_bitbuf(&mut bits)
+    .unwrap();
+    bits.seek(0);
+    lcmc_ind(sender, bits)
+}
+
+#[test]
+fn voice_guard_poll_response_cannot_modify_an_individual_call() {
+    let target = TEST_ISSI + 1;
+    let (mut test, id, _) = connected_simplex_individual_call(TEST_ISSI, target);
+    test.submit_message(voice_guard_info(TEST_ISSI, id, true, Some(1)));
+    test.run_stack(Some(1));
+    let out = test.dump_sinks();
+    assert!(find_lcmc_req(&out, target, CmcePduTypeDl::DInfo).is_none());
+    assert!(out.iter().all(|m| m.dest != TetraEntity::Brew));
+    test.submit_message(voice_guard_info(TEST_ISSI, id, false, Some(1)));
+    test.run_stack(Some(1));
+    assert!(find_lcmc_req(&test.dump_sinks(), target, CmcePduTypeDl::DInfo).is_some());
+}
+
+#[test]
+fn voice_guard_stray_poll_response_does_not_release_a_group_listener() {
+    let mut test = voice_guard_stack();
+    let listener = TEST_ISSI + 1;
+    register_subscriber(&mut test, listener, TEST_GSSI);
+    test.submit_message(build_u_setup_msg(TEST_ISSI, TEST_GSSI));
+    test.run_stack(Some(1));
+    let id = first_d_setup_call_id(&test.dump_sinks(), TEST_GSSI);
+    test.submit_message(voice_guard_info(listener, id, true, None));
+    test.run_stack(Some(1));
+    let out = test.dump_sinks();
+    assert!(find_lcmc_req(&out, listener, CmcePduTypeDl::DRelease).is_none());
+    assert!(out.iter().all(|m| m.dest != TetraEntity::Brew && m.dest != TetraEntity::Umac));
+    test.submit_message(voice_guard_info(listener, id, false, None));
+    test.run_stack(Some(1));
+    assert!(find_lcmc_req(&test.dump_sinks(), listener, CmcePduTypeDl::DRelease).is_some());
 }

@@ -755,6 +755,13 @@ impl CcBsSubentity {
         endpoint_id: u32,
         pdu: UInfo,
     ) {
+        // Poll responses belong only to acknowledged group calls. Until
+        // there is a separate, verified group transaction, do not interpret
+        // a delayed response as an individual modify, DTMF or timer refresh.
+        // Its 14-bit ID may also name a different, still active call.
+        if pdu.poll_response {
+            return;
+        }
         let call_id = pdu.call_identifier;
         let Some(call) = self.individual_calls.get(&call_id).cloned() else {
             tracing::warn!("U-INFO for unknown/non-individual call_id={}, rejecting", call_id);

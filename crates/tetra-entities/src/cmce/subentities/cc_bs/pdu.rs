@@ -1076,6 +1076,14 @@ impl CcBsSubentity {
         //     // We do not implement explicit hook transitions yet; force hook_method_selection=false in responses.
         //     unimplemented_log!("Hook method selection requested, forcing hook_method_selection=false");
         // };
+        // The codec can name special voice services, but the group FSM implements
+        // ordinary P2Mp only. Refuse before granting a floor or sending a setup.
+        let mode = pdu.basic_service_information.communication_type;
+        if !matches!(mode, CommunicationType::P2p | CommunicationType::P2Mp)
+            || (mode == CommunicationType::P2Mp && pdu.called_party_ssi == Some(0xff_ffff))
+        {
+            return false;
+        }
         // Duplex is supported only for P2P calls. P2P supports both simplex and duplex.
         if pdu.basic_service_information.communication_type != CommunicationType::P2p && pdu.simplex_duplex_selection {
             unimplemented_log!(

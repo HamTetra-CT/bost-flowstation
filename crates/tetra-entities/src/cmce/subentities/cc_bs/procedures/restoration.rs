@@ -76,6 +76,15 @@ impl CcBsSubentity {
         pdu: UCallRestore,
     ) {
         let restored_call_id = pdu.call_identifier;
+        // Never reinterpret a special service as an ordinary group by matching
+        // the GSSI or a coincident local call identifier during reselection.
+        let mode = pdu.basic_service_information.as_ref().map(|b| b.communication_type);
+        if matches!(mode, Some(CommunicationType::P2MpAcked | CommunicationType::Broadcast))
+            || (mode != Some(CommunicationType::P2p) && pdu.other_party_ssi == Some(0xff_ffff))
+        {
+            self.reject_call_restore(queue, sender, handle, link_id, endpoint_id, restored_call_id);
+            return;
+        }
         let mut call_id = restored_call_id;
         // "Request to transmit/send data": 0 asks to transmit, 1 asks that another MS may
         // transmit (TS 100 392-2 clause 14.8.36, table 14.74).
@@ -83,10 +92,7 @@ impl CcBsSubentity {
         // The other party of a group call is its GSSI. The basic service information (note 3 to
         // clause 14.7.2.2) tells an individual call apart; without it, assume a group call as the
         // multi-cell lookup always did.
-        let group_restore = pdu
-            .basic_service_information
-            .as_ref()
-            .is_none_or(|b| b.communication_type != CommunicationType::P2p);
+        let group_restore = mode != Some(CommunicationType::P2p);
         let gssi = pdu.other_party_ssi.filter(|_| group_restore).map(|ssi| ssi as u32);
         self.request_registration_if_unknown(queue, sender.ssi);
 

@@ -1486,6 +1486,11 @@ impl<T: NetworkTransport> BrewWorker<T> {
 
     /// Parse an incoming binary Brew message and forward as event
     fn handle_incoming_binary(&mut self, data: &[u8]) {
+        // Private experimental Broadcast / group-ack controls. There is no
+        // radio procedure for either. Never log the body or fabricate a reply.
+        if matches!(data, [BREW_CLASS_SERVICE, 0x32 | 0x33, ..]) {
+            return;
+        }
         match parse_brew_message(data) {
             Ok(msg) => match msg {
                 BrewMessage::CallControl(cc) => self.handle_call_control(cc),
@@ -1760,6 +1765,11 @@ impl<T: NetworkTransport> BrewWorker<T> {
         match cc.call_state {
             CALL_STATE_GROUP_TX => {
                 if let BrewCallPayload::GroupTransmission(gt) = cc.payload {
+                    // GROUP_TX is an ordinary group. Reject all-mobiles before
+                    // a multi-network mapping can substitute a local GSSI.
+                    if !(1..=0xff_fffe).contains(&gt.destination) {
+                        return;
+                    }
                     tracing::info!(
                         "BrewWorker: GROUP_TX uuid={} src={} dst={} prio={} service={} mnemonic={}",
                         cc.identifier,
@@ -2709,6 +2719,36 @@ password = "x"
         assert!(run_commands(MockTransport::new(), commands()).is_empty(), "nothing towards a plain Brew server");
         let older = run_commands(MockTransport::new().with_brew_extensions(&["bts-info", "handover-v1", "ms-cell", "ms-moved"]), commands());
         assert!(older.is_empty(), "nor towards a server without the extension");
+    }
+
+    #[test]
+    fn voice_guard_never_advertises_or_replies_to_unsupported_controls() {
+        let (mut w, events, _commands) = mni_worker(&["bts-info", "group-sds", "broadcast", "broadcast-v1", "group-ack", "group-ack-v1"]);
+        w.announce_cells();
+        let sent = w.transport.sent_payloads();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(json_of(&sent[0])["capabilities"], serde_json::json!(["group-sds"]));
+        let id = Uuid::new_v4();
+        let mut start = vec![BREW_CLASS_SERVICE, 0x32, 1, 1];
+        start.extend(id.as_bytes());
+        start.extend(100u32.to_le_bytes());
+        start.extend(91u32.to_le_bytes());
+        let mut poll = vec![BREW_CLASS_SERVICE, 0x33, 1];
+        poll.extend(serde_json::to_vec(&serde_json::json!({
+            "op":"poll", "key":{"call":id.to_string(),"request":Uuid::new_v4().to_string(),"group":91}
+        })).unwrap());
+        poll.push(0);
+        for packet in [start, poll] {
+            w.handle_incoming_binary(&packet);
+            w.handle_incoming_binary(&packet);
+        }
+        for gssi in [0, 0xff_ffff, u32::MAX] {
+            w.handle_incoming_binary(&build_group_tx(&id, 100, gssi, 0, 0, None));
+        }
+        assert!(events.is_empty());
+        assert_eq!(w.transport.sent_payloads().len(), 1, "no synthetic ready or receipt");
+        w.handle_incoming_binary(&build_group_tx(&id, 100, 91, 0, 0, None));
+        assert!(matches!(events.try_recv(), Ok(BrewEvent::GroupCallStart { uuid, dest_gssi: 91, .. }) if uuid == id));
     }
 
     #[test]
