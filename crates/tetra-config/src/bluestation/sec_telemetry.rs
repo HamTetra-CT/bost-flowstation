@@ -171,6 +171,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn new_events_require_independent_opt_in() {
+        let base = "host = 'telemetry.example.net'\nport = 443\n";
+        for (setting, expected) in [
+            ("", (false, false, false)),
+            ("radio_state_snapshot = true", (true, false, false)),
+            ("report_link_latency = true", (false, true, false)),
+            ("report_system_resources = true", (false, false, true)),
+        ] {
+            let cfg = apply_telemetry_patch(toml::from_str(&format!("{base}{setting}")).unwrap()).unwrap();
+            assert_eq!((cfg.radio_state_snapshot, cfg.report_link_latency, cfg.report_system_resources), expected);
+        }
+    }
+
+    #[test]
     fn system_resources_requires_its_own_explicit_opt_in() {
         let config =
             apply_telemetry_patch(toml::from_str("host='telemetry.example.net'\nport=443\nreport_system_resources=true\n").unwrap())

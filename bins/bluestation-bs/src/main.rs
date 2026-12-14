@@ -152,6 +152,13 @@ fn link_transport(link: &str, section: Option<(&str, u16, bool, Option<(String, 
     }))
 }
 
+/// A stale fallback may predate the operator's telemetry opt-out.
+fn suppress_automatic_telemetry_on_recovery(cfg: &mut StackConfig) {
+    if cfg.telemetry.as_ref().is_some_and(|telemetry| telemetry.automatic_hamtetra) {
+        cfg.telemetry = None;
+    }
+}
+
 fn telemetry_transport(c: &StackConfig) -> Option<(WebSocketTransport, TelemetryOptions)> {
     let t = c.telemetry.as_ref()?;
     let credentials = t.credentials.as_ref().map(|(user, password)| (user.clone(), password.val.clone()));
@@ -161,10 +168,7 @@ fn telemetry_transport(c: &StackConfig) -> Option<(WebSocketTransport, Telemetry
         TELEMETRY_PROTOCOL_VERSION,
         (TELEMETRY_HEARTBEAT_INTERVAL, TELEMETRY_HEARTBEAT_TIMEOUT),
     )?;
-    Some((transport, TelemetryOptions {
-        report_link_latency: t.report_link_latency,
-        automatic_hamtetra: t.automatic_hamtetra,
-    }))
+    Some((transport, TelemetryOptions::from(t)))
 }
 
 fn control_transport(c: &StackConfig) -> Option<WebSocketTransport> {
@@ -202,8 +206,7 @@ fn start_telemetry_worker(cfg: SharedConfig, telemetry_source: TelemetrySource) 
     thread::spawn(move || {
         let (transport, options) = first.unwrap_or_else(|| (idle_transport(), TelemetryOptions::default()));
         let mut worker = TelemetryWorker::new(telemetry_source, transport)
-            .with_link_latency(options.report_link_latency)
-            .for_hamtetra_monitoring(options.automatic_hamtetra)
+            .with_options(options)
             .with_live(live, enabled);
         worker.run();
     })
@@ -914,9 +917,8 @@ fn main() {
             primary_error,
         } => (config, Some((fallback_path, primary_error))),
     };
-    // A stale fallback may predate the operator's telemetry opt-out.
-    if fallback_info.is_some() && stack_cfg.telemetry.as_ref().is_some_and(|telemetry| telemetry.automatic_hamtetra) {
-        stack_cfg.telemetry = None;
+    if fallback_info.is_some() {
+        suppress_automatic_telemetry_on_recovery(&mut stack_cfg);
     }
     // Multi-cell: every cell advertises its siblings as neighbours for reselection.
     stack_cfg.add_sibling_neighbours();
@@ -945,6 +947,9 @@ fn main() {
     };
 
     let _log_guards = debug::setup_logging_default(cfg.config().debug_log.clone());
+    if fallback_info.is_none() {
+        tetra_entities::rssi_reference::initialize(cfg.clone());
+    }
 
     // Apply explicit systemd service name from config, if provided.
     // Used by SDS command control (restart/shutdown) and dashboard OTA.
@@ -1416,6 +1421,31 @@ mod telemetry_tests {
         config.cell.wap_ip = None;
         config.extra_cells.clear();
         config
+    }
+
+    #[test]
+    fn recovery_suppresses_automatic_telemetry_and_preserves_explicit_choices() {
+        let config = |section: &str| {
+            parsing::from_toml_str(&format!(
+                "{}\n[brew]\nhost='core.hamtetra.pt'\ntls=true\nusername=1000001\npassword='test'\n{}",
+                include_str!("../../../example_config/config.toml"),
+                section
+            ))
+            .unwrap()
+        };
+        let mut automatic = config("");
+        assert!(telemetry_transport(&automatic).unwrap().1.automatic_hamtetra);
+        suppress_automatic_telemetry_on_recovery(&mut automatic);
+        assert!(telemetry_transport(&automatic).is_none());
+        let mut disabled = config("[telemetry]\nenabled=false");
+        suppress_automatic_telemetry_on_recovery(&mut disabled);
+        assert!(telemetry_transport(&disabled).is_none());
+        let mut manual = config("[telemetry]\nhost='manual.example'\nport=443\nuse_tls=true\nradio_state_snapshot=true");
+        suppress_automatic_telemetry_on_recovery(&mut manual);
+        let (_, options) = telemetry_transport(&manual).unwrap();
+        assert_eq!(manual.telemetry.unwrap().host, "manual.example");
+        assert!(options.radio_state_snapshot);
+        assert!(!options.automatic_hamtetra && !options.report_link_latency && !options.report_system_resources);
     }
 
     fn wap_profile() -> tetra_config::bluestation::CfgWapIp {

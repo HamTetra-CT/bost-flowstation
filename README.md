@@ -238,7 +238,9 @@ every one checked against independent test vectors:
 - **Encryption (class 2):** the static cipher key (SCK), its number and version, the algorithm
   (**TEA1**, flagged weak — it keeps only 32 of its 80 key bits; **TEA2**; **TEA3**; **TEA4**) and the
   clear talkgroups for radios without encryption (this fork's mixed-cell policy). Radios seen
-  encrypting show a lock badge with the key they use.
+  encrypting show a lock badge with the key they use. `[security] swmi_initiated_ciphering = true`
+  additionally ciphers SCK-capable radios that register with cipher control off (Hytera PT580H
+  never requests ciphering itself); a radio that then sends nothing encrypted is returned to clear.
 - **Encryption (class 3, experimental):** each radio gets its own derived cipher key (DCK) from
   authentication with its K (mutual authentication too); group downlinks use a common cipher key
   (CCK) the station delivers sealed (TA31/TA32) with the location update accept and on request,
@@ -433,9 +435,23 @@ The server side and the Brew messages are documented in brew-server: `docs/Hando
 
 Switching networks by cell: one radio with one home identity (e.g. 901/9999) talks in this server's network on a 9999 cell and in TetraPack / Brandmeister groups on a 901/1638 `via` cell, where it migrates; bridged groups work on both. Table and radio settings in [`Docs/networks.md`](Docs/networks.md).
 
-A radio whose home network (MCC/MNC) differs from the cell's can register here by migration (ETSI TS 100 392-2 clause 16.4.1.1 case b)). Turn it on with the switch next to the "Networks" heading on the Infrastructure page, or a `[multi_network]` section (see `example_config/config.toml`); while it is enabled the cells announce migration in SYSINFO by themselves (clause 18.5.2.1), whatever `migration` in `[cell_info]` says. The station gives the radio a (V)ASSI and its home groups a (V)GSSI (clauses 16.4.7, 16.8.7); groups of this network keep their GSSI. With a brew-server that offers the `mni` extension the visitor shows up at the server under its home ISSI, and the server takes its registration, group calls, individual calls and SDS to its home network (brew-server `docs/Multi-Network.md`); only networks the server reaches and has up are accepted. With any other server visitors work only inside this station. A radio of this network coming back from another one (case c)) registers as usual. Not yet: following a visitor to another station or cell (only the station that gave the (V)ASSI knows it; the others reject it with "ITSI/ATSI unknown" so that it registers again), temporarily disabled radios (case d)), authentication of visitors.
+A radio whose home network (MCC/MNC) differs from the cell's can register here by migration (ETSI TS 100 392-2 clause 16.4.1.1 case b)). Turn it on with the switch next to the "Networks" heading on the Infrastructure page, or a `[multi_network]` section (see `example_config/config.toml`); while it is enabled the cells announce migration in SYSINFO by themselves (clause 18.5.2.1), whatever `migration` in `[cell_info]` says. The station gives the radio a (V)ASSI and its home groups a (V)GSSI (clauses 16.4.7, 16.8.7); groups of this network keep their GSSI. Where the cell broadcasts an MCC/MNC the Brew server has no link for (the server then treats the cell's network as its own), group g of the server's network and group g of the cell are one group: a migrated radio of the server's network gets the cell's GSSI g as its (V)GSSI (the visited network chooses the value, EN 300 392-1 clause 7.2.2), and the server's group calls go out on it, so guests and the cell's own radios are in one group. A group call that names the called group's network (called party TSI, clause 14.2.3) runs on that group's (V)GSSI and is refused when nobody here has the group; it never runs in the cell's group of the same number. With a brew-server that offers the `mni` extension the visitor shows up at the server under its home ISSI, and the server takes its registration, group calls, individual calls and SDS to its home network (brew-server `docs/Multi-Network.md`); only networks the server reaches and has up are accepted. With any other server visitors work only inside this station. A radio of this network coming back from another one (case c)) registers as usual. Not yet: following a visitor to another station or cell (only the station that gave the (V)ASSI knows it; the others reject it with "ITSI/ATSI unknown" so that it registers again), temporarily disabled radios (case d)), authentication of visitors.
 
 Whether a radio migrates or attaches with an identity of its own in the other network is set in the radio, per network: with "ITSI attach" it registers as a radio of that network (on a `via` cell the brew-server sends it there, e.g. to TetraPack); with "Migration" it keeps its home network and gets a (V)ASSI here. On a Motorola MTP6650 this is *Netzwerke → Registrierungsmethode* per network plus *Grundfunktionen → Migration*; details in [`Docs/networks.md`](Docs/networks.md) ("Radio configuration").
+
+## RX alignment: levels in dBm and as S value
+
+> **Status:** tested and in use on our network since 3 December 2026.
+
+A measuring table per cell turns the receiver's dBFS into dBm at the RX input. On the RF page, card **RX alignment (dBm)**: feed a continuous TETRA test signal of a known level into the RX input of the SDR (transmitter on a dummy load), enter the level and press *Take over*; repeat in 1 dB steps. From two points on, the radio list shows each radio's level in dBm and as S value (IARU Region 1, S9 = -93 dBm), values outside the measured range marked with ≈. A table remembers the receive settings it was measured with and is not used once they change; a correction for a cable or filter in front of the SDR can be entered. Tables can be exported and imported as CSV. A brew-server that offers the `rssi-dbm` extension (2.0.6 or newer) gets the level in dBm too and shows it in its radio list, call log and coverage map. Details: [`Docs/rssi-reference.md`](Docs/rssi-reference.md).
+
+<p align="center">
+  <img src="Docs/screenshots/14-rx-alignment.png" alt="RF page — RX alignment (dBm): measuring table with live level" width="720"/>
+</p>
+
+<p align="center">
+  <img src="Docs/screenshots/15-radios-dbm.png" alt="Radio list — signal in dBm and S value" width="720"/>
+</p>
 
 ## Fleet Control: managed from the Brew server *(new in v0.5.11)*
 

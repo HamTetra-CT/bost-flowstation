@@ -2230,6 +2230,7 @@ impl DashboardServer {
     }
 
     pub fn start(&mut self, bind: &str, http_port: u16, https_port: u16) {
+        crate::net_dashboard::rx_level::load(&self.config_path);
         // Fleet Control may start the same OTA as the Update button (`ota_remote`).
         crate::net_dashboard::ota_remote::register(
             self.config_path.clone(),
@@ -2813,6 +2814,9 @@ impl DashboardServer {
                         s.brew_version = s.brew_version.max(*server_version);
                     }
                 }
+                TelemetryEvent::BrewServerNotice { update, phase, from, to, .. } => {
+                    s.brew_notice = Some((brew_notice_json(*update, *phase, from, to, 0), std::time::Instant::now()));
+                }
                 TelemetryEvent::SdsActivity { source_issi, dest_issi } => {
                     s.push_last_heard(*source_issi, "sds", *dest_issi);
                 }
@@ -3133,14 +3137,14 @@ fn serve_security_generate(stream: PrefixedConn, body: &str) {
 }
 
 
+/// The page's message for a planned update or restart of the Brew server. `phase` as in
+/// `net_brew::protocol::ServerNoticePhase`; `age_secs` lets a page that loads later hide an old one.
+fn brew_notice_json(update: bool, phase: u8, from: &str, to: &str, age_secs: u64) -> serde_json::Value {
+    serde_json::json!({"type":"brew_notice","update":update,"phase":phase,"from":from,"to":to,"age_secs":age_secs})
+}
+
 fn event_to_ws_msg(event: &TelemetryEvent) -> Option<String> {
     let v = match event {
-        // The local dashboard already owns this state; this opt-in event is for remote consumers.
-        TelemetryEvent::RadioStateSnapshot { .. }
-        | TelemetryEvent::CellControlSnapshot { .. }
-        | TelemetryEvent::TelemetryLinkLatency { .. }
-        | TelemetryEvent::SysResourceSnapshot { .. }
-        | TelemetryEvent::SdrInventorySnapshot { .. } => return None,
         TelemetryEvent::MsRegistration { issi } => serde_json::json!({"type":"ms_registered","issi":issi}),
         TelemetryEvent::MsCell { issi, cell } => serde_json::json!({"type":"ms_cell","issi":issi,"cell":cell}),
         TelemetryEvent::CellRf { cell, event } => return cell_rf_ws_value(*cell, event).and_then(|v| serde_json::to_string(&v).ok()),
@@ -3161,7 +3165,17 @@ fn event_to_ws_msg(event: &TelemetryEvent) -> Option<String> {
             "source":status.source,
             "detail":status.detail,
         }),
-        TelemetryEvent::MsRssi { issi, rssi_dbfs } => serde_json::json!({"type":"ms_rssi","issi":issi,"rssi_dbfs":rssi_dbfs}),
+        TelemetryEvent::MsRssi { issi, rssi_dbfs } => {
+            if let Some(reading) = crate::rssi_reference::reading(*rssi_dbfs) {
+                serde_json::json!({
+                    "type":"ms_rssi", "issi":issi, "rssi_dbfs":rssi_dbfs,
+                    "rssi_dbm":reading.rssi_dbm, "rssi_dbm_mode":reading.rssi_dbm_mode,
+                    "rssi_offset_db":reading.rssi_offset_db,
+                })
+            } else {
+                serde_json::json!({"type":"ms_rssi","issi":issi,"rssi_dbfs":rssi_dbfs})
+            }
+        }
         TelemetryEvent::MsEnergySaving { issi, mode } => serde_json::json!({"type":"ms_energy_saving","issi":issi,"mode":mode}),
         TelemetryEvent::MsSecurity { issi, authenticated, encrypting } => {
             serde_json::json!({"type":"ms_security","issi":issi,"authenticated":authenticated,"encrypting":encrypting})
@@ -3202,6 +3216,7 @@ fn event_to_ws_msg(event: &TelemetryEvent) -> Option<String> {
         TelemetryEvent::BrewConnected { connected, server_version } => {
             serde_json::json!({"type":"brew_status","connected":connected,"brew_version":server_version})
         }
+        TelemetryEvent::BrewServerNotice { update, phase, from, to, .. } => brew_notice_json(*update, *phase, from, to, 0),
         TelemetryEvent::SdsActivity { source_issi, dest_issi } => {
             serde_json::json!({"type":"last_heard","issi":source_issi,"activity":"sds","dest":dest_issi})
         }
@@ -3296,8 +3311,15 @@ fn event_to_ws_msg(event: &TelemetryEvent) -> Option<String> {
         // Emergency add/remove are broadcast explicitly (transition-gated) from handle_telemetry,
         // so the generic path stays silent — otherwise every periodic re-send would re-broadcast.
         TelemetryEvent::EmergencyAlarm { .. } | TelemetryEvent::EmergencyCancel { .. } => return None,
-        // The Cells card polls /api/cells; this snapshot is for remote telemetry consumers.
-        TelemetryEvent::CellsSnapshot { .. } | TelemetryEvent::StationVersion { .. } | TelemetryEvent::SiteLocation { .. } => return None,
+        // The Cells card polls /api/cells. Remote reports do not enter the dashboard socket.
+        TelemetryEvent::CellsSnapshot { .. }
+        | TelemetryEvent::StationVersion { .. }
+        | TelemetryEvent::SiteLocation { .. }
+        | TelemetryEvent::RadioStateSnapshot { .. }
+        | TelemetryEvent::CellControlSnapshot { .. }
+        | TelemetryEvent::TelemetryLinkLatency { .. }
+        | TelemetryEvent::SysResourceSnapshot { .. }
+        | TelemetryEvent::SdrInventorySnapshot { .. } => return None,
         TelemetryEvent::DapnetLog {
             direction,
             id,
@@ -4555,6 +4577,22 @@ fn handle_connection(
     } else if req_line.contains("POST /api/roaming") {
         let (inner, body_str) = read_post_body(stream);
         serve_roaming_save(inner, &config_path, &shared_config, &body_str);
+    } else if req_line.contains("GET /api/presence-check") {
+        let mut s = stream;
+        drain_http_headers(&mut s);
+        http_json_response(s, 200, &crate::net_dashboard::roaming::presence_check_status(&config_path, shared_config.as_ref()).to_string());
+    } else if req_line.contains("POST /api/presence-check/off") {
+        let (inner, _) = read_post_body(stream);
+        serve_presence_off(inner, &config_path, &shared_config);
+    } else if req_line.contains("POST /api/presence-check/answer") {
+        let (inner, body_str) = read_post_body(stream);
+        let result = serde_json::from_str::<serde_json::Value>(&body_str)
+            .map_err(|e| format!("invalid JSON: {e}"))
+            .and_then(|v| crate::net_dashboard::roaming::apply_presence_answer(&config_path, &v));
+        match result {
+            Ok(()) => http_response(inner, 200, "saved"),
+            Err(e) => http_response(inner, 400, &e),
+        }
     } else if is_fleet_banner_request(&req_line) {
         let mut s = stream;
         drain_http_headers(&mut s);
@@ -4569,6 +4607,16 @@ fn handle_connection(
     } else if req_line.contains("POST /api/fleet-control") {
         let (inner, body_str) = read_post_body(stream);
         serve_fleet_control(inner, &config_path, shared_config.as_ref(), &body_str);
+    } else if req_line.contains("GET /api/rf/rx-level") {
+        let mut s = stream;
+        drain_http_headers(&mut s);
+        http_json_response(s, 200, &crate::net_dashboard::rx_level::state_json().to_string());
+    } else if req_line.contains("POST /api/rf/rx-level") {
+        let (inner, body_str) = read_post_body(stream);
+        match crate::net_dashboard::rx_level::change(&body_str) {
+            Ok(v) => http_json_response(inner, 200, &v.to_string()),
+            Err(e) => http_response(inner, 400, &e),
+        }
     } else if req_line.contains("GET /api/rf/calibration") {
         let mut s = stream;
         drain_http_headers(&mut s);
@@ -5371,6 +5419,11 @@ fn handle_ws(
         let last_heard: Vec<_> = s.last_heard.iter().cloned().collect();
         let brew_online = s.brew_online;
         let brew_version = s.brew_version;
+        let brew_notice = s.brew_notice.as_ref().map(|(v, at)| {
+            let mut v = v.clone();
+            v["age_secs"] = serde_json::json!(at.elapsed().as_secs());
+            v
+        });
         let fallback_active = s.fallback_config_active;
         let fallback_reason = s.fallback_config_reason.clone();
         let last_tx_visual = s.last_tx_visual.clone();
@@ -5402,6 +5455,7 @@ fn handle_ws(
             "type": "snapshot", "ms": ms, "calls": calls, "emergencies": emergencies, "log": logs,
             "cell_security": cell_security,
             "brew_online": brew_online, "brew_version": brew_version, "last_heard": last_heard,
+            "brew_notice": brew_notice,
             "fallback_config_active": fallback_active, "fallback_config_reason": fallback_reason,
             "last_tx_visual": last_tx_visual,
             "last_tx_quality": last_tx_quality,
@@ -6353,6 +6407,24 @@ fn serve_roaming_save(stream: PrefixedConn, config_path: &str, shared: &Option<t
     };
     match crate::net_dashboard::roaming::apply_roaming(&original, &req) {
         Ok(text) => apply_cells_config(stream, config_path, shared, &text, "Infrastructure settings saved".to_string()),
+        Err(e) => http_response(stream, 400, &e),
+    }
+}
+
+/// POST /api/presence-check/off — the notice after login: switches the presence check off on
+/// every cell (`roaming::presence_check_off`); applied live where possible, else restarts. The
+/// answer "off" is stored in `setup.json`, so the notice does not come again.
+fn serve_presence_off(stream: PrefixedConn, config_path: &str, shared: &Option<tetra_config::bluestation::SharedConfig>) {
+    let original = match std::fs::read_to_string(config_path) {
+        Ok(s) => s,
+        Err(e) => return http_response(stream, 500, &format!("cannot read config: {e}")),
+    };
+    match crate::net_dashboard::roaming::presence_check_off(&original) {
+        Ok(text) => {
+            apply_cells_config(stream, config_path, shared, &text, "Presence check switched off".to_string());
+            // The notice has its answer once the saved config really has it off.
+            crate::net_dashboard::roaming::remember_presence_off(config_path);
+        }
         Err(e) => http_response(stream, 400, &e),
     }
 }
@@ -7706,15 +7778,12 @@ fn serve_system_info(mut stream: PrefixedConn, config_path: &str, probe_sdr: boo
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|| ".".to_string());
 
-    // CPU model — /proc/cpuinfo "model name" (x86) or "Model" (ARM/Pi)
-    let cpu_model = std::fs::read_to_string("/proc/cpuinfo")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.to_lowercase().starts_with("model name") || l.to_lowercase().starts_with("hardware"))
-                .and_then(|l| l.splitn(2, ':').nth(1).map(|v| v.trim().to_string()))
-        })
-        .unwrap_or_else(|| "unknown".to_string());
+    // CPU model: "model name" on a PC, board, core and clock on a Raspberry Pi (a 64-bit OS has
+    // no name line), lscpu for an Arm core the table does not know (as in PR #120).
+    let (cpu_khz, cpu_max_khz) = crate::sys_telemetry::cpu_clock_khz();
+    let cpu_model = crate::sys_telemetry::cpu_model(&std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default(), cpu_max_khz, crate::sys_telemetry::lscpu_model_name);
+    // Raspberry Pi firmware: under-voltage / throttling flags (null elsewhere).
+    let throttled = crate::sys_telemetry::throttled();
 
     // CPU core count
     let cpu_cores = std::fs::read_to_string("/proc/cpuinfo")
@@ -7857,6 +7926,9 @@ fn serve_system_info(mut stream: PrefixedConn, config_path: &str, probe_sdr: boo
         "product_repo": tetra_core::PRODUCT_REPO_URL,
         "cpu_model": cpu_model,
         "cpu_cores": cpu_cores,
+        "cpu_mhz": cpu_khz.map(|k| k / 1000),
+        "cpu_max_mhz": cpu_max_khz.map(|k| k / 1000),
+        "throttled": throttled,
         "cpu_pct": cpu_pct,
         "ram_total_mb": ram_total_mb,
         "ram_used_mb": ram_used_mb,
@@ -11084,6 +11156,36 @@ dest_issi = 2632585
             server_version: 0,
         });
         assert_eq!(v(), 1, "reconnect reporting v0 must not downgrade a confirmed v1");
+    }
+
+    /// The menu tile "Brew server update in progress": the page gets each step as it comes,
+    /// and a page that loads later gets the last one with its age.
+    #[test]
+    fn brew_server_notice_reaches_the_page_and_the_snapshot() {
+        let event = TelemetryEvent::BrewServerNotice {
+            seq: 2,
+            started_ms: 1,
+            update: true,
+            phase: 1,
+            from: "2.0.4".to_string(),
+            to: "2.0.5".to_string(),
+        };
+        let msg: serde_json::Value = serde_json::from_str(&event_to_ws_msg(&event).unwrap()).unwrap();
+        assert_eq!(
+            msg,
+            serde_json::json!({"type":"brew_notice","update":true,"phase":1,"from":"2.0.4","to":"2.0.5","age_secs":0})
+        );
+        assert_eq!(super::brew_notice_json(false, 2, "", "", 7)["age_secs"], 7);
+        let server = DashboardServer::new("/tmp/fs_brew_notice_test_config.toml".to_string());
+        assert!(server.state.read().unwrap().brew_notice.is_none());
+        server.handle_telemetry(event);
+        let kept = server.state.read().unwrap().brew_notice.clone().unwrap().0;
+        assert_eq!((kept["phase"].clone(), kept["to"].clone()), (serde_json::json!(1), serde_json::json!("2.0.5")));
+        assert!(crate::net_dashboard::html::DASHBOARD_HTML.contains("case 'brew_notice':") && crate::net_dashboard::html::DASHBOARD_HTML.contains("id=\"srv-notice\""));
+        for lang in ["en", "es"] {
+            let block = crate::net_dashboard::html::DASHBOARD_HTML.split(&format!("\n  {lang}:{{")).nth(1).unwrap();
+            assert!(block[..block.len().min(120_000)].contains("srvn_run:"), "{lang}");
+        }
     }
 
     #[test]

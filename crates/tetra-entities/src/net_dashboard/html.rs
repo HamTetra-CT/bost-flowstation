@@ -300,6 +300,25 @@ body{
 .update-badge:hover{filter:brightness(1.08);transform:translateY(-1px);}
 #sidebar.collapsed .update-badge{display:none!important;}
 
+/* ── Brew server update / restart in progress (sidebar notice, below the update badge) ── */
+.srv-notice{
+  display:none;
+  margin:6px 12px 2px;
+  padding:8px 11px;
+  background:rgba(245,166,35,0.16);
+  border:1px solid rgba(245,166,35,0.55);
+  color:var(--text);
+  border-radius:8px;
+  font-size:11px;font-weight:700;line-height:1.35;letter-spacing:0.01em;
+  text-align:left;white-space:normal;word-break:break-word;
+}
+.srv-notice.is-ok{background:rgba(0,212,168,0.14);border-color:rgba(0,212,168,0.5);}
+.srv-notice.is-bad{background:rgba(255,92,92,0.14);border-color:rgba(255,92,92,0.55);}
+.srv-notice .srv-notice-ver{display:block;margin-top:2px;font-weight:600;opacity:0.8;font-family:var(--mono);}
+.srv-notice .srv-notice-spin{display:inline-block;margin-right:5px;animation:srvNoticeSpin 1.6s linear infinite;}
+@keyframes srvNoticeSpin{to{transform:rotate(360deg);}}
+#sidebar.collapsed .srv-notice{display:none!important;}
+
 /* ── Callsign (indicativ) shown next to an ISSI ── */
 .callsign{
   display:inline-block;
@@ -1739,6 +1758,8 @@ tr.row-emergency td:first-child{box-shadow:inset 3px 0 0 var(--danger);}
   margin-bottom:18px;padding-bottom:12px;border-bottom:1px solid var(--border);
 }
 .modal-actions{display:flex;gap:8px;justify-content:flex-end;margin-top:16px;}
+/* Presence check notice: "Keep it on" stays visibly disabled until the risk is acknowledged. */
+#presence-modal .btn:disabled{opacity:.45;cursor:not-allowed;}
 .form-row{margin-bottom:12px;}
 .wx-src{font-size:12px;color:var(--muted);}
 .wx-src a{color:var(--accent);text-decoration:underline;text-underline-offset:2px;}
@@ -4262,6 +4283,7 @@ label.cp-chk{display:flex;flex-direction:row;align-items:center;gap:8px;font-siz
   <div id="update-badge" class="update-badge"
        onclick="showPage('system',document.getElementById('nav-system'))"
        title="Go to System to update"></div>
+  <div id="srv-notice" class="srv-notice" role="status"></div>
 
   <div class="sidebar-nav">
     <!-- MONITOR — live, read-mostly surfaces (ordered by glance-frequency). -->
@@ -5290,6 +5312,48 @@ label.cp-chk{display:flex;flex-direction:row;align-items:center;gap:8px;font-siz
           </div>
           <div id="rf-reg-result" class="help-text"></div>
         </details>
+      </div>
+
+      <!-- RX alignment: receive levels in dBm from a measuring table per cell (tetra_core::rx_level). -->
+      <div class="section-label" data-i18n="rxl_title">RX alignment (dBm)</div>
+      <div class="rf-quality-card" id="rxl-card">
+        <div class="rf-panel-title">
+          <span data-i18n="rxl_title">RX alignment (dBm)</span>
+          <span class="rf-hint" id="rxl-status">—</span>
+        </div>
+        <div class="help-text" data-i18n="rxl_help">Feed a continuous TETRA test signal of a known level into the RX input of the SDR (transmitter on a dummy load, after a warm-up of about 25 minutes), enter the level and press Take over. Repeat in 1 dB steps. From two points on, levels are shown in dBm. The table must be measured again after every change of the RX gain or of the SDR; a change of hardware cannot be detected.</div>
+        <div class="rf-cal-grid">
+          <label class="field"><span data-i18n="rxl_cell">Cell</span><select id="rxl-cell" class="form-input" onchange="rxlCell=+this.value;rxlRender()"></select></label>
+          <label class="field"><span data-i18n="rxl_table">Table</span><select id="rxl-table" class="form-input" onchange="rxlSelect(+this.value)"></select></label>
+          <label class="field"><span><span data-i18n="rxl_offset">Correction in front of the SDR (dB)</span> <span role="button" tabindex="0" aria-label="Info" data-i18n-title="rxl_offset_help" title="Everything between your reference point and the RX input of the SDR as one measured value in dB." onclick="event.preventDefault();rxlMsg(t('rxl_offset_help'))" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();rxlMsg(t('rxl_offset_help'));}" style="display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;border:1px solid currentColor;border-radius:50%;font-size:11px;font-style:italic;font-family:serif;line-height:1;cursor:pointer;opacity:.75;vertical-align:middle">i</span></span>
+            <span class="rf-cal-range"><input type="text" inputmode="decimal" id="rxl-offset" class="form-input" placeholder="0"><button type="button" class="btn" onclick="rxlOffset()"><span data-i18n="rxl_set">Set</span></button></span>
+          </label>
+        </div>
+        <div class="help-text" id="rxl-settings"></div>
+        <div class="rf-cal-actions" style="flex-wrap:wrap">
+          <button type="button" class="btn" onclick="rxlNew()"><span data-i18n="rxl_new">New table</span></button>
+          <button type="button" class="btn" onclick="rxlRename()"><span data-i18n="rxl_rename">Rename</span></button>
+          <button type="button" class="btn" onclick="rxlExport()"><span data-i18n="rxl_export">Export</span></button>
+          <button type="button" class="btn" onclick="document.getElementById('rxl-file').click()"><span data-i18n="rxl_import">Import</span></button>
+          <input type="file" id="rxl-file" accept=".csv,text/csv,text/plain" style="display:none" onchange="rxlImport(this)">
+          <button type="button" class="btn btn-warn" onclick="rxlClear()"><span data-i18n="rxl_clear">Clear table</span></button>
+          <button type="button" class="btn btn-warn" onclick="rxlDelTable()"><span data-i18n="rxl_del_table">Delete table</span></button>
+        </div>
+        <div class="rf-cal-result" id="rxl-live-box">
+          <div class="rf-cal-actions" style="flex-wrap:wrap;align-items:baseline">
+            <span class="rf-qmetric-label" data-i18n="rxl_live">Measured now</span>
+            <span id="rxl-live" style="font-family:var(--mono);font-size:20px">—</span>
+            <span class="rf-hint" id="rxl-live-hint"></span>
+          </div>
+          <div class="rf-cal-actions" style="flex-wrap:wrap;align-items:center">
+            <label class="field" style="margin:0"><span data-i18n="rxl_level_in">Level at the RX input (dBm)</span><input type="text" inputmode="decimal" id="rxl-dbm" class="form-input" placeholder="-90" onkeydown="if(event.key==='Enter')rxlTake()"></label>
+            <button type="button" class="btn btn-primary" id="rxl-take" onclick="rxlTake()"><span data-i18n="rxl_take">Take over</span></button>
+            <label class="field" style="margin:0"><span><span data-i18n="rxl_step">Then lower the field by (dB)</span> <span role="button" tabindex="0" aria-label="Info" data-i18n-title="rxl_step_help" title="Only a typing aid: after every Take over the level field above is lowered by this many dB." onclick="rxlMsg(t('rxl_step_help'))" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();rxlMsg(t('rxl_step_help'));}" style="display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;border:1px solid currentColor;border-radius:50%;font-size:11px;font-style:italic;font-family:serif;line-height:1;cursor:pointer;opacity:.75;vertical-align:middle">i</span></span><input type="text" inputmode="decimal" id="rxl-step" class="form-input" value="0" style="max-width:90px"></label>
+          </div>
+        </div>
+        <div id="rxl-msg" class="help-text"></div>
+        <div style="overflow-x:auto"><table class="table" id="rxl-points"></table></div>
+        <div class="help-text" id="rxl-range"></div>
       </div>
 
     </div>
@@ -7241,6 +7305,8 @@ label.cp-chk{display:flex;flex-direction:row;align-items:center;gap:8px;font-siz
           <div class="info-row"><div class="info-key" data-i18n="sys_config">Active Config</div><div class="info-val" id="sysConfigPath">—</div></div>
           <div class="info-row"><div class="info-key" data-i18n="sys_lang">Default language</div><div class="info-val"><select id="sys-lang" class="form-input" style="width:auto;min-width:170px" onchange="sysLangChange(this)"></select></div></div>
           <div class="info-row"><div class="info-key" data-i18n="sys_cpu">CPU</div><div class="info-val" id="sysCpu">—</div></div>
+          <div class="info-row" id="sysClockRow" style="display:none"><div class="info-key" data-i18n="sys_clock">CPU clock</div><div class="info-val" id="sysClock">—</div></div>
+          <div class="info-row" id="sysPowerRow" style="display:none"><div class="info-key" data-i18n="sys_power">Power supply</div><div class="info-val" id="sysPower">—</div></div>
           <div class="info-row">
             <div class="info-key" data-i18n="sys_cpu_load">CPU Load</div>
             <div class="info-val" style="flex:1;max-width:220px">
@@ -7652,6 +7718,22 @@ label.cp-chk{display:flex;flex-direction:row;align-items:center;gap:8px;font-siz
   </div>
 </div>
 
+<!-- Presence check notice after login (presenceLoginCheck). No close on Escape or outside
+     click: only the two answers are stored (setup.json presence_notice). Keeping it on needs the
+     acknowledgement ticked. -->
+<div class="modal-overlay" id="presence-modal" role="dialog" aria-modal="true" aria-labelledby="presence-modal-title">
+  <div class="modal">
+    <div class="modal-title" id="presence-modal-title" style="display:flex;align-items:center;gap:8px;color:var(--warn)"><span class="banner-ico" data-icon="alert" style="color:var(--warn)"></span><span data-i18n="presence_notice_title">Presence check is on: please switch it off!</span></div>
+    <div id="presence-modal-body" style="font-size:14px;color:var(--text2);line-height:1.5;white-space:pre-line;margin:4px 0 0"></div>
+    <label class="wifi-modal-check" style="align-items:flex-start;margin-top:14px;line-height:1.4"><input type="checkbox" id="presence-modal-ack" onchange="presenceAckChanged()" style="margin-top:2px"> <span data-i18n="presence_notice_ack">I know what I am doing: the presence check can cause errors. If errors occur, I switch it off first.</span></label>
+    <div id="presence-modal-msg" style="font-size:12px;color:var(--danger);min-height:16px;margin-top:8px"></div>
+    <div class="modal-actions" style="flex-wrap:wrap">
+      <button type="button" class="btn" id="presence-modal-keep" onclick="presenceAnswer('keep_on')" data-i18n="presence_notice_keep" disabled>Keep it on</button>
+      <button type="button" class="btn btn-primary" id="presence-modal-off" onclick="presenceAnswer('off')" data-i18n="presence_notice_off">Switch off now (recommended)</button>
+    </div>
+  </div>
+</div>
+
 <!-- ── Dashboard prompt (replaces browser prompt) ── -->
 <div class="modal-overlay" id="dash-prompt-modal" role="dialog" aria-modal="true" aria-labelledby="dash-prompt-title">
   <div class="modal">
@@ -7983,6 +8065,8 @@ function paintIcons(root){
 // ── i18n ─────────────────────────────────────────────────────────────────
 const LANGS={
   en:{
+    rxl_title:'RX alignment (dBm)',rxl_help:'Feed a continuous TETRA test signal of a known level into the RX input of the SDR (transmitter on a dummy load, after a warm-up of about 25 minutes), enter the level and press Take over. Repeat in 1 dB steps. From two points on, levels are shown in dBm. The table must be measured again after every change of the RX gain or of the SDR; a change of hardware cannot be detected.',rxl_cell:'Cell',rxl_table:'Table',rxl_offset:'Correction in front of the SDR (dB)',rxl_set:'Set',rxl_new:'New table',rxl_rename:'Rename',rxl_export:'Export',rxl_import:'Import',rxl_clear:'Clear table',rxl_del_table:'Delete table',rxl_live:'Measured now',rxl_level_in:'Level at the RX input (dBm)',rxl_take:'Take over',rxl_step:'Then lower the field by (dB)',rxl_step_help:'Only a typing aid: after every Take over, the level field is lowered by this many dB, so a row of steps needs only the generator and one key. Example: 1 and a start at -40 gives -41, -42 and so on. 0 leaves the field as it is, a negative value counts upwards. It changes nothing about the measurement.',rxl_live_hint:'mean over 1 s · moving ±{s} dB',rxl_no_live:'no level: the receiver of this cell is not running',rxl_settings:'Applies to: {s}',rxl_no_rx:'The receive settings of this cell are not known yet.',rxl_st_valid:'Table valid: {n}',rxl_st_type:'Type table in use: {n}',rxl_st_invalid:'Table not valid: measured at other receive settings',rxl_st_not_rising:'Points do not fit: a higher level measured lower. Delete the wrong point.',rxl_st_none:'No table: levels stay in dBFS',rxl_coarse:'coarse steps',rxl_coarse_long:'Steps wider than 1 dB: reduced validity between the points.',rxl_kind_imported:'imported',rxl_kind_type:'type table',rxl_other_settings:'other receive settings',rxl_no_table:'no table yet',rxl_start:'Create a table first (New table).',rxl_few:'At least two points are needed.',rxl_range:'Measured from {lo} to {hi} dBm ({n} points). Outside, the curve is continued and the value marked with ≈.',rxl_type_long:'Table of the device type, not measured on this device: values are marked with ≈ until you measure your own.',rxl_measured_at:'Measured at: {s}.',rxl_th_dbm:'Level at the input (dBm)',rxl_th_s:'S value',rxl_th_dbfs:'Measured (dBFS)',rxl_offset_help:'The table is measured at the RX input of the SDR. Everything between your reference point (for example the antenna socket or the duplexer input) and the SDR goes into this one value: cable, duplexer, filter, preamplifier. A loss is positive (3 dB of cable and duplexer loss: 3), a gain negative (preamplifier with 15 dB: -15); the level shown is the one at the SDR plus this value. Measure it, do not estimate it. 0: levels are shown at the RX input of the SDR. The S value is shown either way.',rxl_th_diff:'Difference (dB)',rxl_th_spread:'Moving',rxl_th_at:'Measured at',rxl_del:'Delete',rxl_name_prompt:'Name of the table (for example SDR and RX gain):',rxl_need_level:'Enter a level in dB (for example -90 or -90,5).',rxl_clear_confirm:'Remove all points of this table?',rxl_del_table_confirm:'Delete this table with all its points?',rxl_import_confirm:'An imported table applies to the current receive settings of this cell. Only a table measured on this very hardware is an alignment; a table of another device is a type table at best. Import?',rxl_err:'Not done: {e}',rxl_ref_sdr:'at the RX input of the SDR',rxl_ref_ant:'at the reference point (correction set)',rxl_continued:'outside the measured range',rxl_type_note:'type table, not measured on this device',
+    presence_notice_title:'Presence check is on: please switch it off!',presence_notice_body:'This station sends every radio that was silent for {secs} s a D-LOCATION UPDATE COMMAND. That causes trouble with many radios: some show a short loss of signal or register anew at every check, and with authentication a check can start a new authentication. We strongly recommend switching it off.',presence_notice_off:'Switch off now (recommended)',presence_notice_keep:'Keep it on',presence_notice_ack:'I know what I am doing: the presence check can cause errors. If errors occur, I switch it off first.',presence_notice_done_title:'Presence check off',presence_notice_done:'The presence check is now off on every cell (checked on the running station).',presence_notice_still:'The presence check is still on: running {run} s, saved {cfg} s. Set it to 0 on the Infrastructure page.',presence_notice_gone:'When it is off, a radio that loses the connection without signing off stays active on this station until the next periodic registration check signs it off (every {period}).',presence_notice_gone_never:'When it is off, a radio that loses the connection without signing off stays active on this station, because the periodic registration check is off as well (periodic_registration_secs = 0).',presence_period_h:'{n} h',presence_period_min:'{n} min',
     cp_title:'SDRs and their cells',cp_help:'Every cell of this station on one page: which SDR carries it, its carriers, network, location area and encryption. Click a cell to edit it. Networks themselves are set up in the Multi Network card on the Infrastructure page. Saving checks the whole config first and restarts the station.',cp_fs:'Sample rate',cp_hw_edit:'SDR settings',cp_hw_hide:'Hide SDR settings',cp_new:'new',cp_primary:'primary',cp_sec:'Encryption',cp_sec_c1:'Clear (class 1)',cp_sec_c2:'Class 2 · TEA{ksg} · SCK {n}',cp_sec_c3:'Class 3 · TEA{ksg}',cp_sec_station:'station [security]',cp_sec_own:'own settings',cp_sec_inherit:'as cell 0',cp_unsaved:'Changed, not saved yet.',cp_ck_title:'Checks',cp_ck_mixed:'Network {net}: {cells} run different security classes. Cells of one network share the class: put them on different networks or give them the same class.',cp_ck_sc3:'Network {net}: class 3 needs its cell alone in its network ({cells}). Put it on its own network or choose class 1 or 2.',cp_ck_net:'Network {net}: {cells} all run class {c} (keys may differ per cell).',cp_ck_alone:'Network {net}: {cells}, class {c}.',cp_ck_la:'Network {net}: {cells} have different location areas, so radios register on every change between them (TS 100 392-2 clause 18.3.4.7.1a).',cp_ck_unused:'Network {net} is used by no cell: kept in the config, inactive (no Brew link).',cp_ck_fits:'The whole config passes the check and all carriers fit their SDR.',cp_station_title:'Set for the whole station (not per cell)',cp_st_sec:'Subscriber keys, E2EE, registration limits',cp_st_infra:'Networks, Brew links, Multi Network, reselection values',cp_st_cfg:'Band plan, TX power, Brew features, timers',cp_t_radio:'Radio',cp_t_net:'Network & area',cp_t_sec:'Encryption & access',cp_t_nb:'Neighbours',cp_f_sdr:'SDR',cp_f_second:'2nd carrier (optional)',cp_f_la:'Location area (empty = as cell 0)',cp_net_as_primary:'as cell 0 ({net})',cp_unused:'unused',cp_net_hint:'MCC/MNC of the network; one network per cell (TS 100 392-2 table 18.17). Networks no cell uses are kept in the config but stay inactive (no Brew link) until a cell selects them.',cp_net_single:'This station runs one network. More networks are added in the Multi Network card on the Infrastructure page.',cp_la_hint:'Same location area on all cells: radios change cell without registering. Own location area per cell: radios register on every change and station and server always know the exact cell (TS 100 392-2 clause 18.3.4.7.1a).',cp_sec_primary:'Cell 0 uses the station\'s [security] settings. Subscriber keys and E2EE stay on the Security page.',cp_nb_hint:'The same neighbour list as on the Infrastructure page; it is saved on its own (Save neighbours). Reselection values stay on the Infrastructure page.',cp_nb_new:'Save the new cell first; then its neighbours can be edited here.',cp_nb_save:'Save neighbours',cp_apply:'Apply',cp_need_carrier:'A main carrier is needed.',cp_carrier_busy:'Carrier {c} is already used by another cell.',cp_freqs_hint:'The frequencies follow from the band plan; they are shown on the cell tile after the check.',cp_open:'Open the Cells page',cp_infra_cells_help:'Cells are added, moved and edited on the Cells page (carriers, network, location area, encryption, neighbours).',cp_cfg_moved:'Colour code, location area and second carrier of each cell are set on the Cells page. The band plan and the TX/RX frequencies of cell 0 stay here.',cp_sec_moved:'Encryption and access of each cell, cell 0 included, are set on the Cells page. This card edits the station\'s [security]: cell 0 and every cell without its own settings use it.',
     home_mc_dc:'MultiCell / DualCarrier',home_mc_cells:'{n} cells',rf_sdrs_cells:'{s} SDRs · {c} cells',rf_sdrs_title:'SDRs',rf_sdr_tab:'SDR #{n} (Cell {cells})',cp_on:'On',cp_off:'Off',cp_off_title:'Switched off',cp_off_sdr:'SDR (off)',cp_onoff_h:'Switch this SDR and its cells off or on. Applied at once without a restart: only this SDR closes or opens, the station and its other cells keep running.',cp_onoff_dirty:'Save or reload the page first: there are unsaved changes.',cp_off_confirm:'Switch off cell(s) {cells}? Calls on them end and their {n} radio(s) move to another cell or register again. Only this SDR closes; everything else keeps running. The settings are kept.',cp_on_confirm:'Switch cell(s) {cells} on again? Only this SDR opens; everything else keeps running.',cp_onoff_restart:'This cannot be applied live and needs a restart of the station: {why}. Restart now?',sdrs:'Cells',sdr_title:'SDRs and the cells on them',sdr_help:'Pick for every SDR how it runs: one cell, one cell on two carriers (multi-carrier, one cell identity) or several cells (multi-cell, each with its own colour code, location area and network). SDRs in different modes can be combined. The centre frequencies are computed from the carriers. Saving checks the whole config first and restarts the station.',sdr_save:'Save and apply',sdr_add_sdr:'Add SDR',sdr_remove_sdr:'Remove SDR',sdr_scan_found:'{n} SDR(s) found',sdr_mode_single:'One cell',sdr_mode_single_h:'one carrier',sdr_mode_mc:'Multi-carrier',sdr_mode_mc_h:'one cell on two carriers',sdr_mode_cells:'Multi-cell',sdr_mode_cells_h:'several cells, each its own identity',sdr_device:'Device',sdr_rate:'Sample rate (MHz)',sdr_ppm:'Frequency correction (ppm)',sdr_rx_ant:'RX antenna',sdr_tx_ant:'TX antenna',sdr_rx_gains:'RX gains (name=dB, …)',sdr_tx_gains:'TX gains (name=dB, …)',sdr_th_cell:'Cell',sdr_th_main:'Main carrier',sdr_th_second:'2nd carrier',sdr_th_move:'Move to',sdr_second_none:'none',sdr_la_inherit:'as cell 0',sdr_cell_primary:'Cell 0 (primary)',sdr_cell_new:'New cell',sdr_n:'SDR {n}',sdr_has_primary:'primary cell',sdr_confirm_drop:'Keep only one cell on this SDR? {n} cell(s) will be removed when you save.',sdr_max_cells:'At most {n} cells per station.',sdr_problem:'Not saved yet: {e}',sdr_centres:'{n} carriers · TX centre {tx} MHz · RX centre {rx} MHz',sdr_centre_single:'one carrier, the SDR tunes to it',sdr_fits:'fits',sdr_not_ok:'see the message above',sdr_confirm_save:'Save the SDRs and cells? What can change at run time applies at once (a cell with a new colour code, network or carrier is rebuilt, its radios register again); anything else restarts the station.',
     sys_lang:'Default language',sys_lang_browser:'Browser language (not set)',sys_lang_confirm:'Set {lang} as the station default language? The FlowStation service restarts (about 20 s off the air).',
@@ -8553,7 +8637,7 @@ const LANGS={
     th_issi:'ISSI',th_issi_cs:'ISSI / Callsign',th_groups:'Groups',th_ee:'Energy Economy',th_signal:'Signal',
     tg_selected:'Selected talkgroup (last keyed up)',
     tg_affiliated_short:'affiliated',tg_affiliated_hint:'Other talkgroups this radio is affiliated to (kept attached on the BS even when scan is off on the device)',
-    th_status:'Status',th_last_seen:'Last seen',th_actions:'Actions',
+    th_status:'Status',th_last_seen:'Last seen',th_actions:'Actions',rssi_reference_label:'one-point estimate',
     th_security:'Security',sec_auth:'AUTH',sec_auth_hint:'Radio proved its authentication key K (TAA1 challenge)',
     sec_clear:'CLEAR',sec_clear_hint:'No encrypted PDU seen from this radio: its signalling and speech are in clear',
     sec_enc_hint:'Radio is encrypting with the cell\'s static cipher key',sec_weak_hint:'TEA1 keeps only 32 of its 80 key bits (TETRA:BURST) — research use only',
@@ -8738,6 +8822,7 @@ const LANGS={
     cfg_apply_confirm:'Apply selected Cell × Brew profiles and restart? Current config.toml will be backed up.',
     cfg_need_name:'Enter a profile name.',cfg_need_select:'Select a profile first.',cfg_deleted:'✓ Deleted',cfg_applied:'✓ Applied — restarting…',cfg_applied_live:'✓ Applied live — no restart needed',cfg_needs_restart:'Needs a restart:',cfg_updated:'✓ Profile saved',
 
+    srvn_run:'Brew server update is running',srvn_rst:'Brew server is restarting',srvn_done:'Brew server update finished',srvn_rdone:'Brew server restart finished',srvn_fail:'Brew server update failed',srvn_roll:'Brew server update rolled back',
     update:'Update',update_available:'Update available',update_title:'OTA Update',
     update_confirm:'Pull latest from the {channel} channel (branch {branch}) and rebuild?\nThe service will restart automatically if a new build is needed.',
     ota_channel_title:'OTA channel',
@@ -8791,7 +8876,7 @@ const LANGS={
     restart_wait_timeout:'The station did not come back in time. Check power and run: systemctl status bluestation-bs — then Retry. Only power-cycle as a last resort.',
     system:'System',sys_info:'System Info',sys_hostname:'Hostname',sys_uptime:'Uptime',
     sys_version:'Bost version',sys_source:'Installed from',sys_os:'OS',sys_config:'Active Config',
-    sys_cpu:'CPU',sys_cpu_load:'CPU Load',sys_ram:'RAM',sys_temp:'CPU Temp',
+    sys_cpu:'CPU',sys_clock:'CPU clock',sys_clock_val:'{n} MHz (highest {m} MHz)',sys_power:'Power supply',sys_th_ok:'OK: no under-voltage or throttling since start',sys_th_now:'now: {l}',sys_th_past:'since start: {l}',sys_th_uv:'under-voltage',sys_th_cap:'clock capped',sys_th_thr:'throttled',sys_th_hot:'temperature limit',sys_cpu_load:'CPU Load',sys_ram:'RAM',sys_temp:'CPU Temp',
     network:'Network',network_links:'Links',network_ethernet:'Ethernet',network_wifi_sec:'WiFi',network_primary_hint:'The default-route address is what U-STATUS and outbound traffic use. You can open the dashboard on any listed IP.',network_default_route:'DEFAULT ROUTE',network_iface:'Interface',network_kind:'Type',network_state:'State',network_no_links:'No network interfaces found.',network_kind_ethernet:'Ethernet',network_kind_wifi:'WiFi',network_kind_other:'Other',network_conn_wired:'Wired connection',network_nm_connected:'Connected',network_nm_disconnected:'Disconnected',network_nm_unavailable:'Unavailable',network_nm_connecting:'Connecting',network_nm_disconnecting:'Disconnecting',network_nm_unmanaged:'Unmanaged',network_nm_deactivating:'Deactivating',eth_warn_lose_access:'If you are connected via Ethernet, disconnecting the cable profile may cut off this session. Keep WiFi or another path available.',eth_no_saved:'No saved Ethernet profiles.',eth_connected:'CONNECTED',wifi_status:'Current connection',wifi_saved:'Saved networks',wifi_visible:'Available networks',wifi_loading:'Loading…',wifi_scanning:'Scanning…',wifi_no_device:'No WiFi device detected on this host.',wifi_radio_disabled:'WiFi radio is disabled.',wifi_not_connected:'Not connected to any network.',wifi_no_saved:'No saved networks.',wifi_no_networks:'No networks in range.',wifi_ssid:'Network',wifi_signal:'Signal',wifi_ip:'IP address',wifi_actions:'Actions',wifi_disconnect:'Disconnect',wifi_connect:'Connect',wifi_connect_to:'Connect to',wifi_connecting:'Connecting…',wifi_connected:'CONNECTED',wifi_connected_ok:'Connected.',wifi_saved_tag:'SAVED',wifi_open:'OPEN',wifi_forget:'Forget',wifi_confirm_forget:'Forget network',wifi_password:'Password',wifi_hidden:'Hidden network (SSID not broadcast)',wifi_add_hidden:'Hidden network',wifi_scan:'Scan',wifi_refresh:'Refresh',wifi_radio_off:'Disable WiFi',wifi_radio_on:'Enable WiFi',wifi_warn_lose_access:'If connected to the dashboard via WiFi, changing networks may temporarily disconnect you. Make sure you have a backup access path (Ethernet or known good network).',wifi_reconnect_hint:'Disconnect only drops the active profile — NetworkManager can reconnect automatically. Use Disable WiFi to keep the radio off on purpose.',wifi_err_no_ssid:'SSID required',cancel:'Cancel',sys_sensors:'Host Hardware Sensors',sys_sensors_empty:'No sensors detected on this host.',sys_rf:'RF Hardware (SoapySDR)',sys_autorefresh:'Auto-refresh 5s',
     profile_edit_title:'Edit Config Profile',profile_edit_btn:'Edit',
     profile_edit_save_ok:'✓ Saved',profile_edit_save_fail:'✗ Save failed',
@@ -8837,6 +8922,8 @@ const LANGS={
     tg_cat_system_ip:'System IP info',tg_cat_system_ip_hint:'After a start and when an address changes: host name, LAN, WAN and Wi-Fi',
   },
   ro:{
+    sys_cpu_cores:'{n} nuclee',sys_clock:'Frecvență CPU',sys_clock_val:'{n} MHz (maxim {m} MHz)',sys_power:'Alimentare',sys_th_ok:'OK: fără subtensiune sau limitare de la pornire',sys_th_now:'acum: {l}',sys_th_past:'de la pornire: {l}',sys_th_uv:'subtensiune',sys_th_cap:'frecvență limitată',sys_th_thr:'limitat',sys_th_hot:'limită de temperatură',
+    presence_notice_title:'Verificarea prezenței este pornită: te rugăm să o oprești!',presence_notice_body:'Această stație trimite fiecărui terminal care a tăcut {secs} s un D-LOCATION UPDATE COMMAND. Asta creează probleme cu multe terminale: unele pierd scurt semnalul sau se înregistrează din nou la fiecare verificare, iar cu autentificare o verificare poate porni o nouă autentificare. Îți recomandăm insistent să o oprești.',presence_notice_off:'Oprește acum (recomandat)',presence_notice_keep:'Las-o pornită',presence_notice_ack:'Știu ce fac: verificarea prezenței poate cauza erori. Dacă apar erori, o opresc mai întâi pe ea.',presence_notice_done_title:'Verificarea prezenței oprită',presence_notice_done:'Verificarea prezenței este acum oprită pe toate celulele (verificat pe stația care rulează).',presence_notice_still:'Verificarea prezenței este încă pornită: în funcțiune {run} s, salvată {cfg} s. Pune-o pe 0 în pagina Infrastructure.',presence_notice_gone:'Când este oprită, un terminal care pierde conexiunea fără să se deconecteze rămâne activ pe această stație până când următoarea verificare periodică a înregistrării îl deconectează (la fiecare {period}).',presence_notice_gone_never:'Când este oprită, un terminal care pierde conexiunea fără să se deconecteze rămâne activ pe această stație, deoarece și verificarea periodică a înregistrării este oprită (periodic_registration_secs = 0).',presence_period_h:'{n} h',presence_period_min:'{n} min',
     "ui_language":"Limbă",
     bts_ip:'IP BTS',offline:'DECONECTAT',online:'CONECTAT',
     brew_online:'ONLINE',brew_offline:'OFFLINE',
@@ -8910,6 +8997,7 @@ const LANGS={
     confirm_shutdown:'Oprire Bost FlowStation?\nServiciul se va opri și trebuie repornit manual.',
     confirm_logout:'Deconectare?',
     saved:'✓ Salvat — repornire pentru aplicare.',save_fail:'✗ Salvare eșuată',conn_error:'Eroare de conexiune.',
+    srvn_run:'Actualizarea serverului Brew este în curs',srvn_rst:'Serverul Brew repornește',srvn_done:'Actualizarea serverului Brew s-a încheiat',srvn_rdone:'Repornirea serverului Brew s-a încheiat',srvn_fail:'Actualizarea serverului Brew a eșuat',srvn_roll:'Actualizarea serverului Brew a fost anulată',
     update:'Update',update_available:'Actualizare disponibilă',update_title:'Update OTA',
     update_confirm:'Descarcă ultima versiune din ramura bost și recompilează?\nServiciul va reporni automat.',
     cr_enhanced:'Versiune îmbunătățită de Aitor, EA4HBL',
@@ -8971,6 +9059,8 @@ const LANGS={
     tg_cat_system_ip:'Info IP sistem',tg_cat_system_ip_hint:'După pornire și la schimbarea unei adrese: nume gazdă, LAN, WAN și Wi-Fi',
   },
   de:{
+    rxl_title:'RX-Abgleich (dBm)',rxl_help:'Ein TETRA-Dauersignal mit bekanntem Pegel am RX-Eingang des SDR einspeisen (Sender an der Dummyload, nach etwa 25 Minuten Einlaufphase), den Pegel eintragen und Übernehmen drücken. In 1-dB-Schritten wiederholen. Ab zwei Punkten werden Pegel in dBm angezeigt. Nach jeder Änderung der RX-Verstärkung oder des SDR muss die Tabelle neu gemessen werden; eine geänderte Hardware kann nicht erkannt werden.',rxl_cell:'Zelle',rxl_table:'Tabelle',rxl_offset:'Korrekturwert vor dem SDR (dB)',rxl_set:'Setzen',rxl_new:'Neue Tabelle',rxl_rename:'Umbenennen',rxl_export:'Export',rxl_import:'Import',rxl_clear:'Tabelle leeren',rxl_del_table:'Tabelle löschen',rxl_live:'Gemessen jetzt',rxl_level_in:'Pegel am RX-Eingang (dBm)',rxl_take:'Übernehmen',rxl_step:'Danach Feld verringern um (dB)',rxl_step_help:'Nur eine Tipphilfe: nach jedem Übernehmen wird das Pegelfeld um so viele dB kleiner gestellt, damit eine Messreihe nur den Generator und eine Taste braucht. Beispiel: 1 und Start bei -40 ergibt -41, -42 und so weiter. 0 lässt das Feld, wie es ist, ein negativer Wert zählt nach oben. An der Messung ändert es nichts.',rxl_live_hint:'Mittel über 1 s · Schwankung ±{s} dB',rxl_no_live:'kein Pegel: der Empfänger dieser Zelle läuft nicht',rxl_settings:'Gilt für: {s}',rxl_no_rx:'Die Empfangseinstellungen dieser Zelle sind noch nicht bekannt.',rxl_st_valid:'Tabelle gültig: {n}',rxl_st_type:'Typ-Tabelle in Verwendung: {n}',rxl_st_invalid:'Tabelle ungültig: bei anderen Empfangseinstellungen gemessen',rxl_st_not_rising:'Punkte passen nicht zusammen: ein höherer Pegel wurde niedriger gemessen. Den falschen Punkt löschen.',rxl_st_none:'Keine Tabelle: Pegel bleiben in dBFS',rxl_coarse:'grobe Schritte',rxl_coarse_long:'Schritte größer als 1 dB: reduzierte Aussagekraft zwischen den Punkten.',rxl_kind_imported:'importiert',rxl_kind_type:'Typ-Tabelle',rxl_other_settings:'andere Empfangseinstellungen',rxl_no_table:'noch keine Tabelle',rxl_start:'Zuerst eine Tabelle anlegen (Neue Tabelle).',rxl_few:'Es braucht mindestens zwei Punkte.',rxl_range:'Gemessen von {lo} bis {hi} dBm ({n} Punkte). Außerhalb wird die Kurve fortgesetzt und der Wert mit ≈ gekennzeichnet.',rxl_type_long:'Tabelle des Gerätetyps, nicht an diesem Gerät gemessen: Werte tragen ≈, bis selbst gemessen wurde.',rxl_measured_at:'Gemessen bei: {s}.',rxl_th_dbm:'Pegel am Eingang (dBm)',rxl_th_s:'S-Stufe',rxl_th_dbfs:'Gemessen (dBFS)',rxl_offset_help:'Die Tabelle wird am RX-Eingang des SDR gemessen. Alles zwischen deinem Bezugspunkt (zum Beispiel Antennenbuchse oder Duplexer-Eingang) und dem SDR kommt in diesen einen Wert: Kabel, Duplexer, Filter, Vorverstärker. Eine Dämpfung ist positiv (3 dB Kabel und Duplexer: 3), eine Verstärkung negativ (Vorverstärker mit 15 dB: -15); angezeigt wird der Pegel am SDR plus dieser Wert. Den Wert messen, nicht schätzen. 0: Pegel gelten am RX-Eingang des SDR. Die S-Stufe wird in beiden Fällen angezeigt.',rxl_th_diff:'Differenz (dB)',rxl_th_spread:'Schwankung',rxl_th_at:'Gemessen am',rxl_del:'Löschen',rxl_name_prompt:'Name der Tabelle (zum Beispiel SDR und RX-Verstärkung):',rxl_need_level:'Einen Pegel in dB eintragen (zum Beispiel -90 oder -90,5).',rxl_clear_confirm:'Alle Punkte dieser Tabelle entfernen?',rxl_del_table_confirm:'Diese Tabelle mit allen Punkten löschen?',rxl_import_confirm:'Eine importierte Tabelle gilt für die aktuellen Empfangseinstellungen dieser Zelle. Ein Abgleich ist nur eine Tabelle, die an genau dieser Hardware gemessen wurde; die Tabelle eines anderen Geräts ist höchstens eine Typ-Tabelle. Importieren?',rxl_err:'Nicht ausgeführt: {e}',rxl_ref_sdr:'am RX-Eingang des SDR',rxl_ref_ant:'am Bezugspunkt (Korrekturwert gesetzt)',rxl_continued:'außerhalb des gemessenen Bereichs',rxl_type_note:'Typ-Tabelle, nicht an diesem Gerät gemessen',
+    presence_notice_title:'Präsenz-Check ist an: bitte ausschalten!',presence_notice_body:'Diese Station schickt jedem Funkgerät, das {secs} s still war, ein D-LOCATION UPDATE COMMAND. Das macht mit vielen Funkgeräten Probleme: manche zeigen bei jedem Check kurz keinen Empfang oder melden sich neu an, und mit Authentisierung kann ein Check eine neue Authentisierung auslösen. Wir empfehlen dringend, ihn auszuschalten.',presence_notice_off:'Jetzt ausschalten (empfohlen)',presence_notice_keep:'Eingeschaltet lassen',presence_notice_ack:'Ich weiß, was ich tue: Der Präsenz-Check kann Fehler verursachen. Wenn Fehler auftreten, schalte ich ihn als Erstes aus.',presence_notice_done_title:'Präsenz-Check aus',presence_notice_done:'Der Präsenz-Check ist jetzt auf allen Zellen aus (an der laufenden Station geprüft).',presence_notice_still:'Der Präsenz-Check ist noch an: laufend {run} s, gespeichert {cfg} s. Stell ihn auf der Seite Infrastructure auf 0.',presence_notice_gone:'Ist er aus, bleibt ein Funkgerät, das die Verbindung verliert, ohne sich abzumelden, auf dieser Station aktiv, bis es die nächste periodische Registrierungsprüfung abmeldet (Intervall: {period}).',presence_notice_gone_never:'Ist er aus, bleibt ein Funkgerät, das die Verbindung verliert, ohne sich abzumelden, auf dieser Station aktiv, weil auch die periodische Registrierungsprüfung aus ist (periodic_registration_secs = 0).',presence_period_h:'{n} Std.',presence_period_min:'{n} Min.',
     cfg_hw_fs:'Sample Rate (MHz)',cfg_hw_fs_ph:'leer = {fs} (Geräte-Default)',cfg_hw_fs_invalid:'Sample Rate muss zwischen 0,2 und 61,44 MHz liegen, oder leer für den Geräte-Default.',
     cfg_help_sample_rate:'Sample Rate des SDR in MHz. Leer = Default des Treibers: Pluto+ 1 MHz, SXceiver/MuCell 0,6 MHz, LimeSDR/USRP 0,512 MHz. Bei Dual Carrier müssen beide Träger hineinpassen (25 kHz pro Trägerschritt). Zellen auf einem SDR brauchen denselben Wert; die Zellen-Seite setzt ihn für sie.',
     cells_sec_open:'offen',cells_sec_title:'Sicherheitsklasse und Verschlüsselungsalgorithmus dieser Zelle',
@@ -9096,6 +9186,7 @@ const LANGS={
     confirm_shutdown:'Bost FlowStation herunterfahren?\nDer Dienst wird gestoppt und muss manuell neu gestartet werden.',
     confirm_logout:'Abmelden?',
     saved:'✓ Gespeichert — Neustart zum Anwenden.',save_fail:'✗ Fehler beim Speichern',conn_error:'Verbindungsfehler.',
+    srvn_run:'Brew-Server-Update läuft',srvn_rst:'Brew-Server wird neu gestartet',srvn_done:'Brew-Server-Update abgeschlossen',srvn_rdone:'Brew-Server-Neustart abgeschlossen',srvn_fail:'Brew-Server-Update fehlgeschlagen',srvn_roll:'Brew-Server-Update zurückgerollt',
     update:'Update',update_available:'Update verfügbar',update_title:'OTA-Update',
     update_confirm:'Neueste Version vom bost-Branch holen und neu bauen?\nDer Dienst startet automatisch neu.',
     cr_enhanced:'Verbesserte Version von Aitor, EA4HBL',
@@ -9132,7 +9223,7 @@ const LANGS={
     update_close:'Schließen',
     system:'System',sys_info:'Systeminfo',sys_hostname:'Hostname',sys_uptime:'Laufzeit',
     sys_os:'OS',sys_version:'Bost-Version',sys_source:'Installiert von',ota_channel_installed:'Installiertes Repository',ota_channel_custom:'Eigene Git-URL',ota_custom_repo:'Git-URL',ota_custom_branch:'Branch',ota_source_line:'Updates kommen von {repo} · {branch}.',ota_source_no_check:'Nicht auf GitHub: keine Update-Prüfung, das Update selbst geht trotzdem.',ota_custom_missing:'Zuerst Git-URL und Branch eintragen.',ota_channel_help:'Standard: das Repository und der Branch, von dem die Station installiert wurde (auch ein Fork). Stable/Beta = Original-Repository main/beta. Eigene Git-URL = beliebiges Repository mit Branch.',sys_config:'Aktive Konfig',
-    sys_cpu:'CPU',sys_cpu_load:'CPU-Auslastung',sys_ram:'RAM',sys_temp:'CPU-Temp',
+    sys_cpu:'CPU',sys_cpu_cores:'{n} Kerne',sys_clock:'CPU-Takt',sys_clock_val:'{n} MHz (höchstens {m} MHz)',sys_power:'Stromversorgung',sys_th_ok:'OK: keine Unterspannung und keine Drosselung seit dem Start',sys_th_now:'jetzt: {l}',sys_th_past:'seit dem Start: {l}',sys_th_uv:'Unterspannung',sys_th_cap:'Takt begrenzt',sys_th_thr:'gedrosselt',sys_th_hot:'Temperaturgrenze',sys_cpu_load:'CPU-Auslastung',sys_ram:'RAM',sys_temp:'CPU-Temp',
     network:'Netzwerk',network_links:'Verbindungen',network_ethernet:'Ethernet',network_wifi_sec:'WLAN',network_primary_hint:'Die Standardroute-Adresse nutzen U-STATUS und ausgehender Verkehr. Das Dashboard ist über jede gelistete IP erreichbar.',network_default_route:'STANDARDROUTE',network_iface:'Schnittstelle',network_kind:'Typ',network_state:'Status',network_no_links:'Keine Netzwerkschnittstellen gefunden.',network_kind_ethernet:'Ethernet',network_kind_wifi:'WLAN',network_kind_other:'Andere',network_conn_wired:'Kabelverbindung',network_nm_connected:'Verbunden',network_nm_disconnected:'Getrennt',network_nm_unavailable:'Nicht verfügbar',network_nm_connecting:'Verbinden',network_nm_disconnecting:'Trennen',network_nm_unmanaged:'Nicht verwaltet',network_nm_deactivating:'Deaktivieren',eth_warn_lose_access:'Wenn Sie per Ethernet verbunden sind, kann das Trennen des Profils diese Sitzung unterbrechen. Halten Sie WLAN oder einen anderen Weg bereit.',eth_no_saved:'Keine gespeicherten Ethernet-Profile.',eth_connected:'VERBUNDEN',wifi_status:'Aktuelle Verbindung',wifi_saved:'Gespeicherte Netzwerke',wifi_visible:'Verfügbare Netzwerke',wifi_loading:'Wird geladen…',wifi_scanning:'Suche läuft…',wifi_no_device:'Kein WLAN-Gerät erkannt.',wifi_radio_disabled:'WLAN-Funk ist deaktiviert.',wifi_not_connected:'Mit keinem Netzwerk verbunden.',wifi_no_saved:'Keine gespeicherten Netzwerke.',wifi_no_networks:'Keine Netzwerke in Reichweite.',wifi_ssid:'Netzwerk',wifi_signal:'Signal',wifi_ip:'IP-Adresse',wifi_actions:'Aktionen',wifi_disconnect:'Trennen',wifi_connect:'Verbinden',wifi_connect_to:'Verbinden mit',wifi_connecting:'Verbinde…',wifi_connected:'VERBUNDEN',wifi_connected_ok:'Verbunden.',wifi_saved_tag:'GESPEICHERT',wifi_open:'OFFEN',wifi_forget:'Vergessen',wifi_confirm_forget:'Netzwerk vergessen',wifi_password:'Passwort',wifi_hidden:'Verstecktes Netzwerk (SSID nicht gesendet)',wifi_add_hidden:'Verstecktes Netzwerk',wifi_scan:'Suchen',wifi_refresh:'Aktualisieren',wifi_radio_off:'WLAN deaktivieren',wifi_radio_on:'WLAN aktivieren',wifi_warn_lose_access:'Wenn Sie über WLAN mit dem Dashboard verbunden sind, kann ein Netzwerkwechsel die Verbindung trennen. Stellen Sie sicher, dass Sie einen alternativen Zugang haben.',wifi_err_no_ssid:'SSID erforderlich',cancel:'Abbrechen',sys_sensors:'Host-Hardware-Sensoren',sys_sensors_empty:'Keine Sensoren erkannt.',sys_rf:'RF-Hardware (SoapySDR)',sys_autorefresh:'Auto-Aktualisierung 5s',
     profile_edit_title:'Konfigprofil bearbeiten',profile_edit_btn:'Bearbeiten',
     profile_edit_save_ok:'✓ Gespeichert',profile_edit_save_fail:'✗ Speichern fehlgeschlagen',
@@ -9143,6 +9234,8 @@ const LANGS={
     sys_bts:'BTS-Verbindung',
   },
   es:{
+    rxl_title:'Ajuste de RX (dBm)',rxl_help:'Inyecta una señal de prueba TETRA continua de nivel conocido en la entrada RX del SDR (transmisor en carga artificial, tras unos 25 minutos de calentamiento), escribe el nivel y pulsa Aceptar. Repite en pasos de 1 dB. A partir de dos puntos los niveles se muestran en dBm. La tabla debe medirse de nuevo tras cada cambio de la ganancia RX o del SDR; un cambio de hardware no se puede detectar.',rxl_cell:'Celda',rxl_table:'Tabla',rxl_offset:'Corrección antes del SDR (dB)',rxl_set:'Fijar',rxl_new:'Tabla nueva',rxl_rename:'Renombrar',rxl_export:'Exportar',rxl_import:'Importar',rxl_clear:'Vaciar tabla',rxl_del_table:'Borrar tabla',rxl_live:'Medido ahora',rxl_level_in:'Nivel en la entrada RX (dBm)',rxl_take:'Aceptar',rxl_step:'Después bajar el campo en (dB)',rxl_step_help:'Solo una ayuda para escribir: tras cada Aceptar el campo de nivel baja estos dB, para que una serie de pasos solo necesite el generador y una tecla. Ejemplo: 1 y un inicio en -40 da -41, -42, etc. 0 deja el campo como está, un valor negativo cuenta hacia arriba. No cambia nada en la medida.',rxl_live_hint:'media de 1 s · variación ±{s} dB',rxl_no_live:'sin nivel: el receptor de esta celda no está en marcha',rxl_settings:'Válido para: {s}',rxl_no_rx:'Aún no se conocen los ajustes de recepción de esta celda.',rxl_st_valid:'Tabla válida: {n}',rxl_st_type:'Tabla de tipo en uso: {n}',rxl_st_invalid:'Tabla no válida: medida con otros ajustes de recepción',rxl_st_not_rising:'Los puntos no encajan: un nivel más alto se midió más bajo. Borra el punto erróneo.',rxl_st_none:'Sin tabla: los niveles siguen en dBFS',rxl_coarse:'pasos gruesos',rxl_coarse_long:'Pasos de más de 1 dB: validez reducida entre los puntos.',rxl_kind_imported:'importada',rxl_kind_type:'tabla de tipo',rxl_other_settings:'otros ajustes de recepción',rxl_no_table:'aún sin tabla',rxl_start:'Crea primero una tabla (Tabla nueva).',rxl_few:'Hacen falta al menos dos puntos.',rxl_range:'Medido de {lo} a {hi} dBm ({n} puntos). Fuera de ese margen la curva se prolonga y el valor se marca con ≈.',rxl_type_long:'Tabla del tipo de dispositivo, no medida en este equipo: los valores llevan ≈ hasta que midas la tuya.',rxl_measured_at:'Medida con: {s}.',rxl_th_dbm:'Nivel en la entrada (dBm)',rxl_th_s:'Valor S',rxl_th_dbfs:'Medido (dBFS)',rxl_offset_help:'La tabla se mide en la entrada RX del SDR. Todo lo que hay entre tu punto de referencia (por ejemplo el conector de antena o la entrada del duplexor) y el SDR entra en este único valor: cable, duplexor, filtro, preamplificador. Una pérdida es positiva (3 dB de cable y duplexor: 3), una ganancia negativa (preamplificador de 15 dB: -15); se muestra el nivel en el SDR más este valor. Mídelo, no lo estimes. 0: los niveles valen en la entrada RX del SDR. El valor S se muestra en ambos casos.',rxl_th_diff:'Diferencia (dB)',rxl_th_spread:'Variación',rxl_th_at:'Medido el',rxl_del:'Borrar',rxl_name_prompt:'Nombre de la tabla (por ejemplo SDR y ganancia RX):',rxl_need_level:'Escribe un nivel en dB (por ejemplo -90 o -90,5).',rxl_clear_confirm:'¿Quitar todos los puntos de esta tabla?',rxl_del_table_confirm:'¿Borrar esta tabla con todos sus puntos?',rxl_import_confirm:'Una tabla importada vale para los ajustes de recepción actuales de esta celda. Solo es un ajuste una tabla medida en este mismo hardware; la tabla de otro equipo es como mucho una tabla de tipo. ¿Importar?',rxl_err:'No realizado: {e}',rxl_ref_sdr:'en la entrada RX del SDR',rxl_ref_ant:'en el punto de referencia (corrección fijada)',rxl_continued:'fuera del margen medido',rxl_type_note:'tabla de tipo, no medida en este equipo',
+    presence_notice_title:'La comprobación de presencia está activa: ¡apágala, por favor!',presence_notice_body:'Esta estación envía a cada radio que lleva {secs} s en silencio un D-LOCATION UPDATE COMMAND. Eso causa problemas con muchas radios: algunas muestran una pérdida breve de señal o se registran de nuevo en cada comprobación, y con autenticación una comprobación puede iniciar una nueva autenticación. Recomendamos encarecidamente apagarla.',presence_notice_off:'Apagar ahora (recomendado)',presence_notice_keep:'Dejarla activa',presence_notice_ack:'Sé lo que hago: la comprobación de presencia puede causar errores. Si aparecen errores, la apago lo primero.',presence_notice_done_title:'Comprobación de presencia apagada',presence_notice_done:'La comprobación de presencia está ahora apagada en todas las celdas (comprobado en la estación en marcha).',presence_notice_still:'La comprobación de presencia sigue activa: en marcha {run} s, guardada {cfg} s. Ponla a 0 en la página Infraestructura.',presence_notice_gone:'Si está apagada, una radio que pierde la conexión sin darse de baja sigue activa en esta estación hasta que la siguiente comprobación de registro periódico la da de baja (cada {period}).',presence_notice_gone_never:'Si está apagada, una radio que pierde la conexión sin darse de baja sigue activa en esta estación, porque la comprobación de registro periódico también está apagada (periodic_registration_secs = 0).',presence_period_h:'{n} h',presence_period_min:'{n} min',
     tg_cat_system_ip:'Info IP del sistema',tg_cat_system_ip_hint:'Tras arrancar y cuando cambia una dirección: nombre de host, LAN, WAN y Wi-Fi',
     cp_title:'Los SDR y sus celdas',cp_help:'Todas las celdas de esta estación en una página: qué SDR la lleva, sus portadoras, red, área de localización y cifrado. Pulsa una celda para editarla. Las redes se crean en la tarjeta Multi Network de la página Infraestructura. Al guardar se comprueba toda la configuración y la estación se reinicia.',cp_fs:'Frecuencia de muestreo',cp_hw_edit:'Ajustes del SDR',cp_hw_hide:'Ocultar ajustes del SDR',cp_new:'nueva',cp_primary:'principal',cp_sec:'Cifrado',cp_sec_c1:'En claro (clase 1)',cp_sec_c2:'Clase 2 · TEA{ksg} · SCK {n}',cp_sec_c3:'Clase 3 · TEA{ksg}',cp_sec_station:'[security] de la estación',cp_sec_own:'ajustes propios',cp_sec_inherit:'como la celda 0',cp_unsaved:'Cambiado, aún sin guardar.',cp_ck_title:'Comprobación',cp_ck_mixed:'Red {net}: {cells} usan clases de seguridad distintas. Las celdas de una red comparten la clase: ponlas en redes distintas o dales la misma clase.',cp_ck_sc3:'Red {net}: la clase 3 necesita su celda sola en la red ({cells}). Ponla en su propia red o elige la clase 1 o 2.',cp_ck_net:'Red {net}: {cells} usan todas la clase {c} (las claves pueden variar por celda).',cp_ck_alone:'Red {net}: {cells}, clase {c}.',cp_ck_la:'Red {net}: {cells} tienen áreas de localización distintas, así que los terminales se registran en cada cambio entre ellas (TS 100 392-2 cláusula 18.3.4.7.1a).',cp_ck_unused:'La red {net} no la usa ninguna celda: se guarda en la configuración, inactiva (sin enlace Brew).',cp_ck_fits:'Toda la configuración pasa la comprobación y todas las portadoras caben en su SDR.',cp_station_title:'Para toda la estación (no por celda)',cp_st_sec:'Claves de abonado, E2EE, límites de registro',cp_st_infra:'Redes, enlaces Brew, Multi Network, valores de reselección',cp_st_cfg:'Plan de banda, potencia TX, funciones Brew, temporizadores',cp_t_radio:'Radio',cp_t_net:'Red y área',cp_t_sec:'Cifrado y acceso',cp_t_nb:'Vecinas',cp_f_sdr:'SDR',cp_f_second:'2.ª portadora (opcional)',cp_f_la:'Área de localización (vacío = como la celda 0)',cp_net_as_primary:'como la celda 0 ({net})',cp_unused:'sin usar',cp_net_hint:'MCC/MNC de la red; una red por celda (TS 100 392-2 tabla 18.17). Las redes que ninguna celda usa se guardan en la configuración pero quedan inactivas (sin enlace Brew) hasta que una celda las elige.',cp_net_single:'Esta estación tiene una red. Más redes se añaden en la tarjeta Multi Network de la página Infraestructura.',cp_la_hint:'Misma área de localización en todas las celdas: los terminales cambian de celda sin registrarse. Área propia por celda: se registran en cada cambio y la estación y el servidor conocen siempre la celda exacta (TS 100 392-2 cláusula 18.3.4.7.1a).',cp_sec_primary:'La celda 0 usa los ajustes [security] de la estación. Claves de abonado y E2EE siguen en la página Seguridad.',cp_nb_hint:'La misma lista de vecinas que en la página Infraestructura; se guarda aparte (Guardar vecinas). Los valores de reselección siguen en la página Infraestructura.',cp_nb_new:'Guarda primero la celda nueva; después se pueden editar aquí sus vecinas.',cp_nb_save:'Guardar vecinas',cp_apply:'Aplicar',cp_need_carrier:'Hace falta una portadora principal.',cp_carrier_busy:'La portadora {c} ya la usa otra celda.',cp_freqs_hint:'Las frecuencias salen del plan de banda; tras la comprobación aparecen en la tarjeta de la celda.',cp_open:'Abrir la página Celdas',cp_infra_cells_help:'Las celdas se añaden, mueven y editan en la página Celdas (portadoras, red, área de localización, cifrado, vecinas).',cp_cfg_moved:'Código de color, área de localización y segunda portadora de cada celda se ajustan en la página Celdas. El plan de banda y las frecuencias TX/RX de la celda 0 siguen aquí.',cp_sec_moved:'El cifrado y el acceso de cada celda, también la celda 0, se ajustan en la página Celdas. Esta tarjeta edita el [security] de la estación: lo usan la celda 0 y toda celda sin ajustes propios.',
     home_mc_dc:'MultiCell / DualCarrier',home_mc_cells:'{n} celdas',rf_sdrs_cells:'{s} SDR · {c} celdas',rf_sdrs_title:'SDR',rf_sdr_tab:'SDR #{n} (Celda {cells})',cp_on:'Encendido',cp_off:'Apagado',cp_off_title:'Apagados',cp_off_sdr:'SDR (apagado)',cp_onoff_h:'Apaga o enciende este SDR con sus celdas. Se aplica al momento sin reiniciar: solo se cierra o abre este SDR, la estación y sus otras celdas siguen funcionando.',cp_onoff_dirty:'Guarda o recarga la página primero: hay cambios sin guardar.',cp_off_confirm:'¿Apagar la(s) celda(s) {cells}? Las llamadas en ellas terminan y sus {n} radio(s) pasan a otra celda o se registran de nuevo. Solo se cierra este SDR; todo lo demás sigue funcionando. Los ajustes se conservan.',cp_on_confirm:'¿Encender de nuevo la(s) celda(s) {cells}? Solo se abre este SDR; todo lo demás sigue funcionando.',cp_onoff_restart:'Esto no se puede aplicar en marcha y requiere reiniciar la estación: {why}. ¿Reiniciar ahora?',sdrs:'Celdas',sdr_title:'Los SDR y sus celdas',sdr_help:'Elige para cada SDR cómo funciona: una celda, una celda en dos portadoras (multiportadora, una sola identidad) o varias celdas (multicelda, cada una con su código de color, área de localización y red). Se pueden combinar SDR en modos distintos. Las frecuencias centrales se calculan a partir de las portadoras. Al guardar se comprueba toda la configuración y la estación se reinicia.',sdr_save:'Guardar y aplicar',sdr_add_sdr:'Añadir SDR',sdr_remove_sdr:'Quitar SDR',sdr_scan_found:'{n} SDR encontrados',sdr_mode_single:'Una celda',sdr_mode_single_h:'una portadora',sdr_mode_mc:'Multiportadora',sdr_mode_mc_h:'una celda en dos portadoras',sdr_mode_cells:'Multicelda',sdr_mode_cells_h:'varias celdas, cada una con su identidad',sdr_device:'Dispositivo',sdr_rate:'Frecuencia de muestreo (MHz)',sdr_ppm:'Corrección de frecuencia (ppm)',sdr_rx_ant:'Antena RX',sdr_tx_ant:'Antena TX',sdr_rx_gains:'Ganancias RX (nombre=dB, …)',sdr_tx_gains:'Ganancias TX (nombre=dB, …)',sdr_th_cell:'Celda',sdr_th_main:'Portadora principal',sdr_th_second:'2.ª portadora',sdr_th_move:'Mover a',sdr_second_none:'ninguna',sdr_la_inherit:'como la celda 0',sdr_cell_primary:'Celda 0 (principal)',sdr_cell_new:'Celda nueva',sdr_n:'SDR {n}',sdr_has_primary:'celda principal',sdr_confirm_drop:'¿Dejar solo una celda en este SDR? Al guardar se quitarán {n} celda(s).',sdr_max_cells:'Como máximo {n} celdas por estación.',sdr_problem:'Aún sin guardar: {e}',sdr_centres:'{n} portadoras · centro TX {tx} MHz · centro RX {rx} MHz',sdr_centre_single:'una portadora, el SDR se sintoniza en ella',sdr_fits:'cabe',sdr_not_ok:'ver el mensaje de arriba',sdr_confirm_save:'¿Guardar los SDR y las celdas? Lo que puede cambiar en marcha se aplica al momento (una celda con nuevo código de color, red o portadora se reconstruye y sus radios se registran de nuevo); lo demás reinicia la estación.',
@@ -9367,7 +9460,7 @@ const LANGS={
     sds_as_issi:'Se envía como ISSI {issi}',
     sds_msg_label:'Mensaje',cancel:'Cancelar',confirm:'Confirmar',ok:'Aceptar',notice:'Aviso',action_failed:'Error',send:'Enviar',
     th_issi:'ISSI',th_issi_cs:'ISSI / Indicativo',th_groups:'Grupos',th_ee:'Ahorro Energía',th_signal:'Señal',
-    th_status:'Estado',th_last_seen:'Visto',th_actions:'Acciones',
+    th_status:'Estado',th_last_seen:'Visto',th_actions:'Acciones',rssi_reference_label:'estimación con una referencia',
     security:'Seguridad',th_security:'Seguridad',sec_auth:'AUTH',sec_auth_hint:'La radio ha demostrado su clave de autenticación K (desafío TAA1)',
     sec_clear:'CLARO',sec_clear_hint:'No se ha visto ninguna PDU cifrada de esta radio: su señalización y su voz van en claro',
     sec_enc_hint:'La radio cifra con la clave estática (SCK) de la celda',sec_weak_hint:'TEA1 conserva solo 32 de sus 80 bits de clave (TETRA:BURST): solo para investigación',
@@ -9480,6 +9573,7 @@ const LANGS={
     cfg_help_brew_lip:'Reenvía cada informe LIP UL a Brew hacia el ISSI de abajo, digan lo que digan las radios como destino.',
     cfg_help_brew_lip_issi:'ISSI de destino en Brew para LIP capturado (1–16777215).',
     cfg_brew_sds:'Reenvío SDS',cfg_brew_rssi:'Exportar RSSI',cfg_brew_lip:'Reenvío de LIP',cfg_brew_lip_issi:'ISSI de destino de LIP a través de Brew',
+    srvn_run:'Actualización del servidor Brew en curso',srvn_rst:'El servidor Brew se está reiniciando',srvn_done:'Actualización del servidor Brew terminada',srvn_rdone:'Reinicio del servidor Brew terminado',srvn_fail:'La actualización del servidor Brew ha fallado',srvn_roll:'Actualización del servidor Brew revertida',
     update:'Actualizar',update_available:'Actualización disponible',update_title:'Actualización OTA',
     update_confirm:'¿Obtener lo último del canal {channel} (rama {branch}) y recompilar?\nEl servicio se reiniciará automáticamente si hace falta una build nueva.',
     ota_channel_title:'Canal OTA',
@@ -9533,7 +9627,7 @@ const LANGS={
     restart_wait_timeout:'La estación no ha vuelto a tiempo. Revisa la alimentación y ejecuta: systemctl status bluestation-bs — luego Reintentar. Solo corta la corriente como último recurso.',
     system:'Sistema',sys_info:'Info del Sistema',sys_hostname:'Hostname',sys_uptime:'Tiempo activo',
     sys_os:'OS',sys_version:'Versión Bost',sys_source:'Instalado desde',sys_config:'Config Activa',
-    sys_cpu:'CPU',sys_cpu_load:'Carga CPU',sys_ram:'RAM',sys_temp:'Temp CPU',
+    sys_cpu:'CPU',sys_clock:'Reloj CPU',sys_clock_val:'{n} MHz (máximo {m} MHz)',sys_power:'Alimentación',sys_th_ok:'OK: sin subtensión ni limitación desde el arranque',sys_th_now:'ahora: {l}',sys_th_past:'desde el arranque: {l}',sys_th_uv:'subtensión',sys_th_cap:'reloj limitado',sys_th_thr:'limitada',sys_th_hot:'límite de temperatura',sys_cpu_load:'Carga CPU',sys_ram:'RAM',sys_temp:'Temp CPU',
     network:'Red',network_links:'Enlaces',network_ethernet:'Ethernet',network_wifi_sec:'WiFi',network_primary_hint:'La dirección de la ruta por defecto es la que usan U-STATUS y el tráfico saliente. Puedes abrir el dashboard con cualquiera de las IPs listadas.',network_default_route:'RUTA POR DEFECTO',network_iface:'Interfaz',network_kind:'Tipo',network_state:'Estado',network_no_links:'No se encontraron interfaces de red.',network_kind_ethernet:'Ethernet',network_kind_wifi:'WiFi',network_kind_other:'Otra',network_conn_wired:'Conexión cableada',network_nm_connected:'Conectado',network_nm_disconnected:'Desconectado',network_nm_unavailable:'No disponible',network_nm_connecting:'Conectando',network_nm_disconnecting:'Desconectando',network_nm_unmanaged:'Sin gestionar',network_nm_deactivating:'Desactivando',eth_warn_lose_access:'Si estás conectado por Ethernet, desconectar el perfil cableado puede cortar esta sesión. Mantén WiFi u otra vía disponible.',eth_no_saved:'Sin perfiles Ethernet guardados.',eth_connected:'CONECTADO',wifi_status:'Conexión actual',wifi_saved:'Redes guardadas',wifi_visible:'Redes disponibles',wifi_loading:'Cargando…',wifi_scanning:'Escaneando…',wifi_no_device:'No se detectó dispositivo WiFi.',wifi_radio_disabled:'Radio WiFi desactivada.',wifi_not_connected:'No conectado a ninguna red.',wifi_no_saved:'Sin redes guardadas.',wifi_no_networks:'Sin redes en rango.',wifi_ssid:'Red',wifi_signal:'Señal',wifi_ip:'Dirección IP',wifi_actions:'Acciones',wifi_disconnect:'Desconectar',wifi_connect:'Conectar',wifi_connect_to:'Conectar a',wifi_connecting:'Conectando…',wifi_connected:'CONECTADO',wifi_connected_ok:'Conectado.',wifi_saved_tag:'GUARDADO',wifi_open:'ABIERTO',wifi_forget:'Olvidar',wifi_confirm_forget:'Olvidar red',wifi_password:'Contraseña',wifi_hidden:'Red oculta (SSID no difundido)',wifi_add_hidden:'Red oculta',wifi_scan:'Escanear',wifi_refresh:'Actualizar',wifi_radio_off:'Desactivar WiFi',wifi_radio_on:'Activar WiFi',wifi_warn_lose_access:'Si estás conectado al dashboard vía WiFi, cambiar de red puede desconectarte temporalmente. Asegúrate de tener una vía de acceso alternativa.',wifi_reconnect_hint:'Desconectar solo baja el perfil activo - NetworkManager puede reconectar solo. Usa Desactivar WiFi para dejar la radio apagada a proposito.',wifi_err_no_ssid:'SSID requerido',cancel:'Cancelar',sys_sensors:'Sensores del Sistema',sys_sensors_empty:'No se detectaron sensores.',sys_rf:'Hardware RF (SoapySDR)',sys_autorefresh:'Auto-actualización 5s',
     profile_edit_title:'Editar Perfil Config',profile_edit_btn:'Editar',
     profile_edit_save_ok:'✓ Guardado',profile_edit_save_fail:'✗ Error al guardar',
@@ -9552,6 +9646,8 @@ const LANGS={
     sys_bts:'Conexión BTS',
   },
   hu:{
+    sys_cpu_cores:'{n} mag',sys_clock:'CPU-órajel',sys_clock_val:'{n} MHz (legfeljebb {m} MHz)',sys_power:'Tápellátás',sys_th_ok:'OK: indulás óta nem volt alulfeszültség vagy lassítás',sys_th_now:'most: {l}',sys_th_past:'indulás óta: {l}',sys_th_uv:'alulfeszültség',sys_th_cap:'órajel korlátozva',sys_th_thr:'lassítva',sys_th_hot:'hőmérsékleti korlát',
+    presence_notice_title:'A jelenlét-ellenőrzés be van kapcsolva: kérjük, kapcsold ki!',presence_notice_body:'Ez az állomás minden rádiónak, amely {secs} másodpercig csendes volt, D-LOCATION UPDATE COMMAND üzenetet küld. Ez sok rádiónál gondot okoz: egyesek minden ellenőrzéskor rövid időre elveszítik a jelet vagy újra bejelentkeznek, hitelesítéssel pedig egy ellenőrzés új hitelesítést indíthat. Nyomatékosan javasoljuk a kikapcsolását.',presence_notice_off:'Kikapcsolás most (ajánlott)',presence_notice_keep:'Bekapcsolva hagyom',presence_notice_ack:'Tudom, mit csinálok: a jelenlét-ellenőrzés hibákat okozhat. Ha hibák jelentkeznek, először ezt kapcsolom ki.',presence_notice_done_title:'Jelenlét-ellenőrzés kikapcsolva',presence_notice_done:'A jelenlét-ellenőrzés most minden cellán ki van kapcsolva (a futó állomáson ellenőrizve).',presence_notice_still:'A jelenlét-ellenőrzés még be van kapcsolva: futó {run} s, mentett {cfg} s. Állítsd 0-ra az Infrastructure oldalon.',presence_notice_gone:'Kikapcsolt állapotban az a rádió, amely kijelentkezés nélkül elveszíti a kapcsolatot, aktív marad ezen az állomáson, amíg a következő időszakos regisztráció-ellenőrzés ki nem jelentkezteti (gyakoriság: {period}).',presence_notice_gone_never:'Kikapcsolt állapotban az a rádió, amely kijelentkezés nélkül elveszíti a kapcsolatot, aktív marad ezen az állomáson, mert az időszakos regisztráció-ellenőrzés is ki van kapcsolva (periodic_registration_secs = 0).',presence_period_h:'{n} óra',presence_period_min:'{n} perc',
     "ui_language":"Nyelv",
     bts_ip:'BTS IP',offline:'OFFLINE',online:'ONLINE',
     brew_online:'ONLINE',brew_offline:'OFFLINE',
@@ -9606,6 +9702,7 @@ const LANGS={
     confirm_shutdown:'Leállítja a Bost FlowStation-t?\nA szolgáltatást kézzel kell újraindítani.',
     confirm_logout:'Kijelentkezik?',
     saved:'✓ Mentve — újraindítás szükséges az alkalmazáshoz.',save_fail:'✗ Mentési hiba',conn_error:'Kapcsolódási hiba.',
+    srvn_run:'A Brew szerver frissítése folyamatban',srvn_rst:'A Brew szerver újraindul',srvn_done:'A Brew szerver frissítése befejeződött',srvn_rdone:'A Brew szerver újraindítása befejeződött',srvn_fail:'A Brew szerver frissítése nem sikerült',srvn_roll:'A Brew szerver frissítése visszavonva',
     update:'Frissítés',update_available:'Elérhető frissítés',update_title:'OTA frissítés',
     update_confirm:'Letölti a legújabb verziót a bost ágból és újraépíti?\nA szolgáltatás automatikusan újraindul.',
     cr_enhanced:'Fejlesztett verzió: Aitor, EA4HBL',
@@ -9637,6 +9734,8 @@ const LANGS={
     network:'Hálózat',network_links:'Kapcsolatok',network_ethernet:'Ethernet',network_wifi_sec:'WiFi',network_primary_hint:'Az alapértelmezett útvonal címét használja az U-STATUS és a kimenő forgalom. A vezérlőpult bármely listázott IP-n elérhető.',network_default_route:'ALAPÉRTELMEZETT ÚTVONAL',network_iface:'Interfész',network_kind:'Típus',network_state:'Állapot',network_no_links:'Nincs hálózati interfész.',network_kind_ethernet:'Ethernet',network_kind_wifi:'WiFi',network_kind_other:'Egyéb',network_conn_wired:'Vezetékes kapcsolat',network_nm_connected:'Csatlakoztatva',network_nm_disconnected:'Szétkapcsolva',network_nm_unavailable:'Nem elérhető',network_nm_connecting:'Csatlakozás',network_nm_disconnecting:'Szétkapcsolás',network_nm_unmanaged:'Nem kezelt',network_nm_deactivating:'Kikapcsolás',eth_warn_lose_access:'Ha Etherneten csatlakozik, a kábeles profil bontása megszakíthatja a munkamenetet. Tartson WiFi-t vagy más útvonalat készenlétben.',eth_no_saved:'Nincs mentett Ethernet-profil.',eth_connected:'KAPCSOLÓDVA',wifi_status:'Jelenlegi kapcsolat',wifi_saved:'Mentett hálózatok',wifi_visible:'Elérhető hálózatok',wifi_loading:'Betöltés…',wifi_scanning:'Keresés…',wifi_no_device:'Nem észlelhető WiFi eszköz.',wifi_radio_disabled:'WiFi rádió letiltva.',wifi_not_connected:'Nincs kapcsolat hálózathoz.',wifi_no_saved:'Nincs mentett hálózat.',wifi_no_networks:'Nincs hálózat hatótávolságon belül.',wifi_ssid:'Hálózat',wifi_signal:'Jelerősség',wifi_ip:'IP-cím',wifi_actions:'Műveletek',wifi_disconnect:'Bontás',wifi_connect:'Csatlakozás',wifi_connect_to:'Csatlakozás:',wifi_connecting:'Csatlakozás…',wifi_connected:'KAPCSOLÓDVA',wifi_connected_ok:'Csatlakoztatva.',wifi_saved_tag:'MENTETT',wifi_open:'NYITOTT',wifi_forget:'Elfelejtés',wifi_confirm_forget:'Hálózat elfelejtése',wifi_password:'Jelszó',wifi_hidden:'Rejtett hálózat (SSID nem sugárzott)',wifi_add_hidden:'Rejtett hálózat',wifi_scan:'Keresés',wifi_refresh:'Frissítés',wifi_radio_off:'WiFi letiltása',wifi_radio_on:'WiFi engedélyezése',wifi_warn_lose_access:'Ha WiFi-n keresztül csatlakozol a vezérlőpulthoz, a hálózat módosítása lecsatlakoztathat. Biztosíts alternatív hozzáférést.',wifi_err_no_ssid:'SSID szükséges',cancel:'Mégse',sys_sensors:'Gazdagép szenzorok',sys_sensors_empty:'Nem észlelhetők szenzorok.',
   },
   zh:{
+    sys_cpu_cores:'{n} 核',sys_clock:'CPU 频率',sys_clock_val:'{n} MHz（最高 {m} MHz）',sys_power:'供电',sys_th_ok:'正常：启动以来无欠压或降频',sys_th_now:'当前：{l}',sys_th_past:'启动以来：{l}',sys_th_uv:'欠压',sys_th_cap:'频率受限',sys_th_thr:'降频',sys_th_hot:'温度限制',
+    presence_notice_title:'存在检查已开启：请将其关闭！',presence_notice_body:'本站会向每台静默 {secs} 秒的电台发送 D-LOCATION UPDATE COMMAND。这会给许多电台带来问题：有些电台在每次检查时会短暂失去信号或重新注册，启用鉴权时一次检查还可能触发新的鉴权。强烈建议将其关闭。',presence_notice_off:'立即关闭（推荐）',presence_notice_keep:'保持开启',presence_notice_ack:'我清楚自己在做什么：存在检查可能导致故障。如果出现故障，我会首先将其关闭。',presence_notice_done_title:'存在检查已关闭',presence_notice_done:'所有小区的存在检查现已关闭（已在运行中的基站上确认）。',presence_notice_still:'存在检查仍在运行：运行值 {run} 秒，保存值 {cfg} 秒。请在 Infrastructure 页面将其设为 0。',presence_notice_gone:'关闭后，未注销就失去连接的电台会在本站保持活动状态，直到下一次周期性注册检查将其注销（每 {period}）。',presence_notice_gone_never:'关闭后，未注销就失去连接的电台会一直在本站保持活动状态，因为周期性注册检查也已关闭（periodic_registration_secs = 0）。',presence_period_h:'{n} 小时',presence_period_min:'{n} 分钟',
     "ui_language":"语言",
     bts_ip:'BTS IP',offline:'离线',online:'在线',
     brew_online:'在线',brew_offline:'离线',
@@ -9696,6 +9795,7 @@ const LANGS={
     confirm_shutdown:'确定关闭 Bost FlowStation？\n服务将停止，需要手动重启。',
     confirm_logout:'确定注销吗？',
     saved:'✓ 已保存 — 重启后生效',save_fail:'✗ 保存失败',conn_error:'连接错误',
+    srvn_run:'Brew 服务器正在更新',srvn_rst:'Brew 服务器正在重启',srvn_done:'Brew 服务器更新完成',srvn_rdone:'Brew 服务器重启完成',srvn_fail:'Brew 服务器更新失败',srvn_roll:'Brew 服务器更新已回滚',
     update:'更新',update_available:'有可用更新',update_title:'OTA 在线更新',
     update_confirm:'是否从 bost 分支拉取最新代码并重新构建？\n服务将自动重启。',
     cr_enhanced:'改进版本：Aitor, EA4HBL',
@@ -9732,6 +9832,7 @@ const LANGS={
 // Portuguese (Portugal) and French translations by Gustavo Encarnação — CS7ATL.
   pt:{
     "roam_tel_title":"Telemetria",
+    "rssi_reference_label":"estimativa com uma referência",
     "roam_tel_mode":"Modo de telemetria",
     "roam_tel_auto":"Automática",
     "roam_tel_manual":"Manual",
@@ -9739,6 +9840,8 @@ const LANGS={
     "roam_tel_auto_to":"A estação usa as credenciais Brew para enviar telemetria para {host}:{port}.",
     "roam_tel_auto_unavailable":"A telemetria automática requer uma ligação Brew elegível ao HamTetra. Podes configurar um servidor manualmente.",
     "roam_telemetry_help":"A estação envia o seu estado por WebSocket. Ao desativar o envio, as definições manuais são guardadas. Guardar reinicia a estação.",
+    sys_clock:'Relógio da CPU',sys_clock_val:'{n} MHz (máximo {m} MHz)',sys_power:'Alimentação',sys_th_ok:'OK: sem subtensão nem limitação desde o arranque',sys_th_now:'agora: {l}',sys_th_past:'desde o arranque: {l}',sys_th_uv:'subtensão',sys_th_cap:'relógio limitado',sys_th_thr:'limitada',sys_th_hot:'limite de temperatura',
+    "presence_notice_title": "A verificação de presença está ligada: desligue-a, por favor!", "presence_notice_body": "Esta estação envia a cada rádio que esteve em silêncio {secs} s um D-LOCATION UPDATE COMMAND. Isso causa problemas com muitos rádios: alguns perdem o sinal por instantes ou registam-se de novo em cada verificação e, com autenticação, uma verificação pode iniciar uma nova autenticação. Recomendamos vivamente que a desligue.", "presence_notice_off": "Desligar agora (recomendado)", "presence_notice_keep": "Manter ligada", "presence_notice_ack": "Sei o que estou a fazer: a verificação de presença pode causar erros. Se surgirem erros, desligo-a primeiro.", "presence_notice_done_title": "Verificação de presença desligada", "presence_notice_done": "A verificação de presença está agora desligada em todas as células (verificado na estação em funcionamento).", "presence_notice_still": "A verificação de presença continua ligada: em funcionamento {run} s, guardada {cfg} s. Coloque-a a 0 na página Infrastructure.", "presence_notice_gone": "Com ela desligada, um rádio que perde a ligação sem se desregistar continua ativo nesta estação até a próxima verificação de registo periódico o desregistar (a cada {period}).", "presence_notice_gone_never": "Com ela desligada, um rádio que perde a ligação sem se desregistar continua ativo nesta estação, porque a verificação de registo periódico também está desligada (periodic_registration_secs = 0).", "presence_period_h": "{n} h", "presence_period_min": "{n} min",
     "ui_language":"Idioma",
     "sys_power_reporting": "{n} sensor(es) a enviar dados",
     "sys_power_total": "Total: {value} W",
@@ -10478,6 +10581,12 @@ const LANGS={
     "cfg_applied": "✓ Aplicado — a reiniciar…",
     "cfg_updated": "✓ Perfil guardado",
     "update": "Atualizar",
+    "srvn_run": "Atualização do servidor Brew em curso",
+    "srvn_rst": "O servidor Brew está a reiniciar",
+    "srvn_done": "Atualização do servidor Brew concluída",
+    "srvn_rdone": "Reinício do servidor Brew concluído",
+    "srvn_fail": "A atualização do servidor Brew falhou",
+    "srvn_roll": "Atualização do servidor Brew revertida",
     "update_available": "Atualização disponível",
     "update_title": "Atualização OTA",
     "update_confirm": "Obter a versão mais recente do canal {channel} (branch {branch}) e recompilar?\nO serviço reiniciará automaticamente se for necessária uma nova compilação.",
@@ -11023,6 +11132,8 @@ const LANGS={
     "confirm_clear_log": "Limpar o registo?"
 },
   fr:{
+    sys_clock:'Fréquence CPU',sys_clock_val:'{n} MHz (max. {m} MHz)',sys_power:'Alimentation',sys_th_ok:'OK : ni sous-tension ni bridage depuis le démarrage',sys_th_now:'maintenant : {l}',sys_th_past:'depuis le démarrage : {l}',sys_th_uv:'sous-tension',sys_th_cap:'fréquence plafonnée',sys_th_thr:'bridé',sys_th_hot:'limite de température',
+    "presence_notice_title": "La vérification de présence est activée : désactivez-la, s'il vous plaît !", "presence_notice_body": "Cette station envoie à chaque radio restée silencieuse pendant {secs} s un D-LOCATION UPDATE COMMAND. Cela pose problème avec de nombreuses radios : certaines perdent brièvement le signal ou se réenregistrent à chaque vérification, et avec l'authentification une vérification peut lancer une nouvelle authentification. Nous recommandons vivement de la désactiver.", "presence_notice_off": "Désactiver maintenant (recommandé)", "presence_notice_keep": "La laisser activée", "presence_notice_ack": "Je sais ce que je fais : la vérification de présence peut provoquer des erreurs. Si des erreurs apparaissent, je la désactive en premier.", "presence_notice_done_title": "Vérification de présence désactivée", "presence_notice_done": "La vérification de présence est maintenant désactivée sur toutes les cellules (vérifié sur la station en marche).", "presence_notice_still": "La vérification de présence est toujours active : en marche {run} s, enregistrée {cfg} s. Mettez-la à 0 sur la page Infrastructure.", "presence_notice_gone": "Lorsqu'elle est désactivée, une radio qui perd la connexion sans se désinscrire reste active sur cette station jusqu'à ce que la prochaine vérification d'enregistrement périodique la désinscrive (intervalle : {period}).", "presence_notice_gone_never": "Lorsqu'elle est désactivée, une radio qui perd la connexion sans se désinscrire reste active sur cette station, car la vérification d'enregistrement périodique est aussi désactivée (periodic_registration_secs = 0).", "presence_period_h": "{n} h", "presence_period_min": "{n} min",
     "ui_language":"Langue",
     "sys_power_reporting": "{n} capteur(s) transmettent des données",
     "sys_power_total": "Total : {value} W",
@@ -11762,6 +11873,12 @@ const LANGS={
     "cfg_applied": "✓ Appliqué — redémarrage…",
     "cfg_updated": "✓ Profil enregistré",
     "update": "Mettre à jour",
+    "srvn_run": "Mise à jour du serveur Brew en cours",
+    "srvn_rst": "Le serveur Brew redémarre",
+    "srvn_done": "Mise à jour du serveur Brew terminée",
+    "srvn_rdone": "Redémarrage du serveur Brew terminé",
+    "srvn_fail": "Échec de la mise à jour du serveur Brew",
+    "srvn_roll": "Mise à jour du serveur Brew annulée",
     "update_available": "Mise à jour disponible",
     "update_title": "Mise à jour OTA",
     "update_confirm": "Récupérer la dernière version du canal {channel} (branche {branch}) et recompiler ?\nLe service redémarrera automatiquement si une nouvelle compilation est nécessaire.",
@@ -12650,7 +12767,7 @@ function showPage(name,el){
   if(name==='stations'){loadBtsInfoLegacy();loadCells();loadDualCarrier();refreshProfileSelects();}
   if(name==='dgna'){syncDgnaAttachmentModePicker();renderDgnaPage();}
   if(name==='sdslog'){loadSdsLog();}
-  if(name==='rf'){loadCells();calRefresh();
+  if(name==='rf'){loadCells();calRefresh();rxlRefresh();
     requestAnimationFrame(()=>{
       try{
         rfResizeCanvas('rf-spectrum');
@@ -12674,6 +12791,7 @@ function showPage(name,el){
     // Avoid a fresh GitHub stampede on every System visit — badge uses cache ≤90s.
     if(!otaLastCheck||otaLastCheck.check_failed)checkUpdate();
     else applyUpdateCheckUi(otaLastCheck);
+    if(brewNotice)setBrewNotice({...brewNotice,age_secs:Math.round((Date.now()-brewNotice.at)/1000)});
   }
   else if(sysAutoRefreshTimer){clearInterval(sysAutoRefreshTimer);sysAutoRefreshTimer=null;const cb=document.getElementById('sys-autorefresh');if(cb)cb.checked=false;}
   if(name==='network')networkRefresh();
@@ -15241,6 +15359,7 @@ function handleMsg(msg){
       });
       if(msg.log&&msg.log.length){document.getElementById('log-container').innerHTML='';msg.log.forEach(e=>appendLog(e));}
       setBrewStatus(!!msg.brew_online,Math.max(1,msg.brew_version||0));
+      setBrewNotice(msg.brew_notice||null);
       state.secByIssi={};(msg.ms||[]).forEach(m=>{state.secByIssi[m.issi]={authenticated:!!m.authenticated,encrypting:!!m.encrypting};});
       state.homeByIssi={};(msg.ms||[]).forEach(m=>{if(m.home)state.homeByIssi[m.issi]=m.home;});
       setCellSecurity(msg.cell_security||null);
@@ -15258,6 +15377,8 @@ function handleMsg(msg){
       renderAll();renderEmergencyBanner();refreshCallsigns();break;
     case 'brew_status':
       setBrewStatus(!!msg.connected,Math.max(1,msg.brew_version||0));break;
+    case 'brew_notice':
+      setBrewNotice(msg);break;
     case 'ms_registered':
       // Defaults include selected_group:null so a re-register event doesn't strip the
       // property off an existing entry (Object.assign with a defaults object that omits the
@@ -15292,7 +15413,9 @@ function handleMsg(msg){
       if(state.ms[msg.issi]&&(state.ms[msg.issi].cell??0)===msg.cell){delete state.ms[msg.issi];delete state.secByIssi[msg.issi];delete state.homeByIssi[msg.issi];renderStations();renderDgnaPage();}
       break;
     case 'ms_rssi':
-      if(state.ms[msg.issi]){state.ms[msg.issi].rssi_dbfs=msg.rssi_dbfs;state.ms[msg.issi]._last_seen_ts=Date.now();}
+      if(state.ms[msg.issi]){
+        Object.assign(state.ms[msg.issi],{rssi_dbfs:msg.rssi_dbfs,rssi_dbm:msg.rssi_dbm??null,rssi_dbm_mode:msg.rssi_dbm_mode??null,_last_seen_ts:Date.now()});
+      }
       scheduleStationsRender();break;
     case 'ms_groups':
       if(state.ms[msg.issi]){const cur=new Set(state.ms[msg.issi].groups||[]);(msg.groups||[]).forEach(g=>cur.add(g));state.ms[msg.issi].groups=[...cur];(state.ms[msg.issi].group_catalog||[]).forEach(g=>{if(cur.has(g.gssi))g.is_attached=true;});}
@@ -15459,8 +15582,170 @@ function activityBadge(activity){
   if(activity==='sds')return`<span class="pill pill-info">${t('act_sds')}</span>`;
   return`<span class="pill pill-idle">${activity}</span>`;
 }
+// ── RX alignment: receive levels in dBm from a measuring table per cell ─────────
+// The arithmetic mirrors tetra_core::rx_level (convert, s_value): keep them in step.
+let rxlState=null,rxlCell=0,rxlTimer=null,rxlBusy=false;
+function rxlNum(v){const n=parseFloat(String(v).trim().replace(',','.'));return isFinite(n)?n:null;}
+function rxlFmt(v){return(v==null||!isFinite(v))?'—':(Math.round(v*10)/10).toFixed(1);}
+// dBFS to dBm: pairs [[dbfs,dbm],…] lowest dBFS first. Straight line between neighbours; outside
+// the measured range the outermost line is continued and marked.
+function rxlConvert(pairs,dbfs){
+  if(!pairs||pairs.length<2||!isFinite(dbfs))return null;
+  const line=(a,b)=>a[1]+(dbfs-a[0])*(b[1]-a[1])/(b[0]-a[0]),last=pairs.length-1;
+  if(dbfs<pairs[0][0])return{dbm:line(pairs[0],pairs[1]),continued:true};
+  if(dbfs>pairs[last][0])return{dbm:line(pairs[last-1],pairs[last]),continued:true};
+  let i=0;while(i<last-1&&dbfs>pairs[i+1][0])i++;
+  return{dbm:line(pairs[i],pairs[i+1]),continued:false};
+}
+// S value above 30 MHz (IARU Region 1 R.1): S9 = -93 dBm, 6 dB per S unit.
+function rxlS(dbm){
+  if(dbm>=-93){const o=Math.round(dbm+93);return o>=1?'S9 + '+o+' dB':'S9';}
+  return'S'+Math.max(0,9+Math.floor((dbm+93)/6));
+}
+function rxlCellState(cell){return rxlState&&(rxlState.cells||[]).find(c=>c.cell===cell)||null;}
+// The level of a cell in dBm, or null without a usable table for its receive settings.
+function rxlLevel(cell,dbfs){
+  const c=rxlCellState(cell);
+  if(!c||c.active==null||dbfs==null)return null;
+  const tb=c.tables[c.active];
+  const pairs=tb.points.map(p=>[p.dbfs,p.dbm]).sort((a,b)=>a[0]-b[0]);
+  const v=rxlConvert(pairs,dbfs);
+  if(!v)return null;
+  return{dbm:v.dbm+(c.offset_db||0),continued:v.continued,ant:!!c.offset_db,type:tb.kind==='type'};
+}
+// "-85.0 dBm · S9 + 8 dB" (with ≈ when continued or from a type table), or '' without a table.
+function rxlText(cell,dbfs){
+  const l=rxlLevel(cell,dbfs);
+  if(!l)return'';
+  return((l.continued||l.type)?'≈ ':'')+rxlFmt(l.dbm)+' dBm · '+rxlS(l.dbm);
+}
+function rxlNote(cell,dbfs){
+  const l=rxlLevel(cell,dbfs);
+  if(!l)return'';
+  const n=[rxlFmt(dbfs)+' dBFS',t(l.ant?'rxl_ref_ant':'rxl_ref_sdr')];
+  if(l.continued)n.push(t('rxl_continued'));
+  if(l.type)n.push(t('rxl_type_note'));
+  return n.join(' · ');
+}
+async function rxlRefresh(){
+  if(rxlTimer){clearTimeout(rxlTimer);rxlTimer=null;}
+  try{
+    const r=await fetch('/api/rf/rx-level',{credentials:'same-origin'});
+    if(r.ok){rxlState=await r.json();rxlRender();}
+  }catch{}
+  // The live level every second while the RF page shows, else only the tables now and then.
+  const on=document.getElementById('page-rf')?.classList.contains('active');
+  rxlTimer=setTimeout(rxlRefresh,on?1000:30000);
+}
+function rxlMsg(s,bad){const e=document.getElementById('rxl-msg');if(e){e.textContent=s||'';e.style.color=bad?'var(--danger)':'';}}
+async function rxlPost(o){
+  if(rxlBusy)return null;
+  rxlBusy=true;
+  try{
+    const r=await fetch('/api/rf/rx-level',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({cell:rxlCell},o))});
+    if(!r.ok){rxlMsg(t('rxl_err',{e:await r.text()}),true);return null;}
+    const d=await r.json();
+    if(d.state){rxlState=d.state;rxlRender();}
+    rxlMsg('');
+    return d;
+  }catch(e){rxlMsg(t('rxl_err',{e:String(e)}),true);return null;}
+  finally{rxlBusy=false;}
+}
+function rxlShown(){const c=rxlCellState(rxlCell);if(!c)return null;const i=c.selected!=null&&c.selected<c.tables.length?c.selected:c.active;return i==null?null:i;}
+function rxlRender(){
+  const card=document.getElementById('rxl-card');
+  if(!card||!rxlState)return;
+  const cells=rxlState.cells||[];
+  if(!cells.some(c=>c.cell===rxlCell)&&cells.length)rxlCell=cells[0].cell;
+  const c=rxlCellState(rxlCell);
+  const sel=document.getElementById('rxl-cell');
+  const opts=cells.map(x=>'<option value="'+x.cell+'">'+escHtml(t('cells_cell',{n:x.cell}))+'</option>').join('');
+  if(sel.dataset.o!==opts){sel.innerHTML=opts;sel.dataset.o=opts;}
+  sel.value=String(rxlCell);
+  if(!c)return;
+  const shown=rxlShown(),tb=shown==null?null:c.tables[shown];
+  const tsel=document.getElementById('rxl-table');
+  const kinds={measured:'',imported:' · '+t('rxl_kind_imported'),type:' · '+t('rxl_kind_type')};
+  const topts=c.tables.map((x,i)=>'<option value="'+i+'">'+escHtml(x.name+(kinds[x.kind]||'')+(x.fits?'':' · '+t('rxl_other_settings')))+'</option>').join('')||'<option value="">'+escHtml(t('rxl_no_table'))+'</option>';
+  if(tsel.dataset.o!==topts){tsel.innerHTML=topts;tsel.dataset.o=topts;}
+  if(shown!=null)tsel.value=String(shown);
+  const off=document.getElementById('rxl-offset');
+  if(document.activeElement!==off)off.value=rxlFmt(c.offset_db||0);
+  setText('rxl-settings',c.rx_desc?t('rxl_settings',{s:c.rx_desc}):t('rxl_no_rx'));
+  // Status: valid, or why not.
+  let st;
+  if(c.active!=null){const a=c.tables[c.active];st=t(a.kind==='type'?'rxl_st_type':'rxl_st_valid',{n:a.name})+(a.coarse?' · '+t('rxl_coarse'):'');}
+  else if(tb&&!tb.fits)st=t('rxl_st_invalid');
+  else if(tb&&tb.problem==='not_rising')st=t('rxl_st_not_rising');
+  else st=t('rxl_st_none');
+  setText('rxl-status',st);
+  const lv=c.live;
+  setText('rxl-live',lv?rxlFmt(lv.dbfs)+' dBFS':'—');
+  let hint=lv?t('rxl_live_hint',{s:rxlFmt(lv.spread)}):t('rxl_no_live');
+  if(lv){const x=rxlText(rxlCell,lv.dbfs);if(x)hint+=' · '+x;}
+  setText('rxl-live-hint',hint);
+  document.getElementById('rxl-take').disabled=!(lv&&tb&&tb.fits);
+  const pts=document.getElementById('rxl-points');
+  if(!tb){pts.innerHTML='';setText('rxl-range',t('rxl_start'));return;}
+  const rows=tb.points.map(p=>'<tr><td>'+rxlFmt(p.dbm)+'</td><td>'+rxlS(p.dbm)+'</td><td>'+rxlFmt(p.dbfs)+'</td><td>'+rxlFmt(p.dbm-p.dbfs)+'</td><td>±'+rxlFmt(p.spread)+'</td><td>'+escHtml(p.at||'')+'</td><td><button type="button" class="btn btn-sm" onclick="rxlDelPoint('+p.dbm+')">'+escHtml(t('rxl_del'))+'</button></td></tr>').join('');
+  const html='<thead><tr><th>'+escHtml(t('rxl_th_dbm'))+'</th><th>'+escHtml(t('rxl_th_s'))+'</th><th>'+escHtml(t('rxl_th_dbfs'))+'</th><th>'+escHtml(t('rxl_th_diff'))+'</th><th>'+escHtml(t('rxl_th_spread'))+'</th><th>'+escHtml(t('rxl_th_at'))+'</th><th></th></tr></thead><tbody>'+rows+'</tbody>';
+  if(pts.dataset.h!==html){pts.innerHTML=html;pts.dataset.h=html;}
+  let rg=tb.range?t('rxl_range',{lo:rxlFmt(tb.range[0]),hi:rxlFmt(tb.range[1]),n:tb.points.length}):t('rxl_start');
+  if(tb.problem==='few_points')rg+=' '+t('rxl_few');
+  if(tb.problem==='not_rising')rg+=' '+t('rxl_st_not_rising');
+  if(tb.coarse)rg+=' '+t('rxl_coarse_long');
+  if(tb.kind==='type')rg+=' '+t('rxl_type_long');
+  if(tb.rx_desc&&!tb.fits)rg+=' '+t('rxl_measured_at',{s:tb.rx_desc});
+  setText('rxl-range',rg);
+}
+function rxlAskName(def){const n=window.prompt(t('rxl_name_prompt'),def||'');return n==null?null:n.trim();}
+async function rxlNew(){const n=rxlAskName('');if(n==null)return;await rxlPost({op:'new',name:n});}
+async function rxlRename(){const i=rxlShown();if(i==null)return;const n=rxlAskName(rxlCellState(rxlCell).tables[i].name);if(!n)return;await rxlPost({op:'rename',table:i,name:n});}
+async function rxlSelect(i){if(isFinite(i))await rxlPost({op:'select',table:i});}
+async function rxlTake(){
+  const i=rxlShown(),f=document.getElementById('rxl-dbm'),dbm=rxlNum(f.value);
+  if(i==null){rxlMsg(t('rxl_start'),true);return;}
+  if(dbm==null){rxlMsg(t('rxl_need_level'),true);return;}
+  const d=await rxlPost({op:'take',table:i,dbm:dbm});
+  // The next level, so that a row of steps needs only the generator and one key.
+  const step=rxlNum(document.getElementById('rxl-step').value);
+  if(d&&step){f.value=rxlFmt(dbm-step);}
+}
+async function rxlDelPoint(dbm){const i=rxlShown();if(i!=null)await rxlPost({op:'delete_point',table:i,dbm:dbm});}
+async function rxlClear(){const i=rxlShown();if(i!=null&&confirm(t('rxl_clear_confirm')))await rxlPost({op:'clear',table:i});}
+async function rxlDelTable(){const i=rxlShown();if(i!=null&&confirm(t('rxl_del_table_confirm')))await rxlPost({op:'delete_table',table:i});}
+async function rxlOffset(){const v=rxlNum(document.getElementById('rxl-offset').value);if(v==null){rxlMsg(t('rxl_need_level'),true);return;}document.getElementById('rxl-offset').blur();await rxlPost({op:'offset',offset_db:v});}
+async function rxlExport(){
+  const i=rxlShown();if(i==null)return;
+  const d=await rxlPost({op:'export',table:i,station:location.hostname});
+  if(!d||!d.csv)return;
+  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([d.csv],{type:'text/csv'}));a.download=d.filename;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+}
+async function rxlImport(inp){
+  const f=inp.files&&inp.files[0];inp.value='';
+  if(!f)return;
+  if(!confirm(t('rxl_import_confirm')))return;
+  const csv=await f.text();
+  await rxlPost({op:'import',csv:csv});
+}
+// The tables are needed on every page that shows a level (radios list).
+setTimeout(rxlRefresh,1500);
+
 function rssiColor(v){if(v==null)return'var(--text3)';if(v>-20)return'var(--accent)';if(v>-30)return'var(--accent2)';if(v>-40)return'var(--warn)';return'var(--danger)';}
 function rssiPct(v){if(v==null)return 0;return Math.max(0,Math.min(100,(v+60)/50*100));}
+function rssiDisplay(m){
+  // A measuring table of the radio's cell (RX alignment) comes first; the one-point estimate
+  // (FLOWSTATION_RSSI_REFERENCE_*) only where no table applies.
+  if(Number.isFinite(m.rssi_dbfs)){
+    const c=m.cell!=null?m.cell:0,x=rxlText(c,m.rssi_dbfs);
+    // Level and S value on two lines, so the column keeps its width.
+    if(x)return {text:x.split(' · ').map(escHtml).join('<br>'),title:rxlNote(c,m.rssi_dbfs)};
+  }
+  if(Number.isFinite(m.rssi_dbm)&&m.rssi_dbm_mode==='one-point-reference'){
+    return {text:`${m.rssi_dbm.toFixed(1)} dBm`,title:t('rssi_reference_label')};
+  }
+  return {text:Number.isFinite(m.rssi_dbfs)?`${m.rssi_dbfs.toFixed(1)} dBFS`:'—',title:''};
+}
 // Map RSSI to a .gauge threshold class (no JS color literals): strong=ok,
 // usable=info, marginal=warn, weak/none=danger/idle.
 function rssiGaugeClass(v){if(v==null)return'is-idle';if(v>-20)return'';if(v>-30)return'is-info';if(v>-40)return'is-warn';return'is-danger';}
@@ -16017,7 +16302,7 @@ function renderStations(){
     return;
   }
   tb.innerHTML=ms.sort((a,b)=>a.issi-b.issi).map(m=>{
-    const r=m.rssi_dbfs,rL=r!=null?`${r.toFixed(1)} dBFS`:'—',pct=rssiPct(r),gcls=rssiGaugeClass(r);
+    const r=m.rssi_dbfs,pct=rssiPct(r),gcls=rssiGaugeClass(r),display=rssiDisplay(m);
     // Compact groups: selected TG pill + chevron popover for affiliates (same UX as LST roster).
     const grps=typeof lstGroupsCell==='function'?lstGroupsCell(m):'<span class="badge badge-dim">—</span>';
     const ls=m._last_seen_ts?Math.floor((Date.now()-m._last_seen_ts)/1000):m.last_seen_secs_ago;
@@ -16025,7 +16310,7 @@ function renderStations(){
     return`<tr${emg?' class="row-emergency"':''} data-ms-issi="${m.issi}">
       <td>${emg?'<span class="badge badge-emergency">'+t('call_emergency')+'</span> ':''}${msIdCell(m,m.cell!=null?' <span class="badge badge-dim" title="'+escHtmlAttr(t('cells_cell',{n:m.cell}))+'">C'+m.cell+'</span>':'')}</td><td>${grps}</td>
       <td class="col-mobile-hide">${eeLabel(m.energy_saving_mode||0)}</td>
-      <td><div class="gauge ${gcls}"><div class="gauge-track"><div class="gauge-fill" style="width:${pct}%"></div></div><span class="gauge-value">${rL}</span></div></td>
+      <td><div class="gauge ${gcls}"><div class="gauge-track"><div class="gauge-fill" style="width:${pct}%"></div></div><span class="gauge-value"${display.title?` title="${escHtmlAttr(display.title)}"`:''}>${display.text}</span></div></td>
       <td>${secCell(m)}</td>
       <td><span class="pill pill-ok">${t('online_badge')}</span></td>
       <td class="col-mobile-hide">${lastSeenLabel(ls)}</td>
@@ -20620,7 +20905,7 @@ function roamRenderBrew(){
   if(!b.configured){el.innerHTML=escHtml(t('roam_brew_off'))+fleetRow();return;}
   const wasOpen=!!el.querySelector('details[open]');
   const on=b.extensions.filter(x=>x.offered).length;
-  const cat={'fleet-control':'roam_feat_fleet','bts-info':'roam_feat_roam','handover-v1':'roam_feat_roam','ms-cell':'roam_feat_roam','ms-moved':'roam_feat_roam','ms-reselection':'roam_feat_roam','call-restore':'roam_feat_calls','call-handoff':'roam_feat_calls','cell-directory':'roam_feat_cells','group-access':'roam_feat_groups','group-sds':'roam_feat_groups','dgna-report':'roam_feat_groups','issi-check':'roam_feat_net','mni':'roam_feat_net','sds-time':'roam_feat_other','emergency-end':'roam_feat_other','status-msg':'roam_feat_other'};
+  const cat={'fleet-control':'roam_feat_fleet','bts-info':'roam_feat_roam','handover-v1':'roam_feat_roam','ms-cell':'roam_feat_roam','ms-moved':'roam_feat_roam','ms-reselection':'roam_feat_roam','call-restore':'roam_feat_calls','call-handoff':'roam_feat_calls','cell-directory':'roam_feat_cells','group-access':'roam_feat_groups','group-sds':'roam_feat_groups','dgna-report':'roam_feat_groups','issi-check':'roam_feat_net','mni':'roam_feat_net','sds-time':'roam_feat_other','emergency-end':'roam_feat_other','status-msg':'roam_feat_other','ms-disable':'roam_feat_other','server-notice':'roam_feat_other','rssi-dbm':'roam_feat_other'};
   const order=['roam_feat_fleet','roam_feat_roam','roam_feat_calls','roam_feat_cells','roam_feat_groups','roam_feat_net','roam_feat_other'];
   const ext=order.map(k=>{
     const xs=b.extensions.filter(x=>(cat[x.name]||'roam_feat_other')===k);
@@ -21577,6 +21862,14 @@ function renderSystemInfo(opts){
     // CPU — gauge fill width + threshold state class on the .gauge wrapper.
     const cpuEl=document.getElementById('sysCpu');
     if(cpuEl) cpuEl.textContent=(sysData.cpu_model||'—')+(sysData.cpu_cores?(' ('+t('sys_cpu_cores',{n:sysData.cpu_cores})+')'):'');
+    // Clock now / highest, and the Pi firmware's under-voltage and throttling flags.
+    const clkRow=document.getElementById('sysClockRow');
+    if(clkRow){clkRow.style.display=sysData.cpu_mhz?'':'none';const e=document.getElementById('sysClock');if(e&&sysData.cpu_mhz)e.textContent=t('sys_clock_val',{n:sysData.cpu_mhz,m:sysData.cpu_max_mhz||'—'});}
+    const pwRow=document.getElementById('sysPowerRow');
+    if(pwRow){const th=sysData.throttled;pwRow.style.display=(th==null)?'none':'';const e=document.getElementById('sysPower');
+      if(e&&th!=null){const now=[],past=[];[['sys_th_uv',0],['sys_th_cap',1],['sys_th_thr',2],['sys_th_hot',3]].forEach(([k,b])=>{if(th&(1<<b))now.push(t(k));else if(th&(1<<(b+16)))past.push(t(k));});
+        e.textContent=!now.length&&!past.length?t('sys_th_ok'):[now.length?t('sys_th_now',{l:now.join(', ')}):'',past.length?t('sys_th_past',{l:past.join(', ')}):''].filter(Boolean).join(' · ');
+        e.style.color=now.length?'var(--danger)':past.length?'var(--warn)':'';}}
     const cpuPct=sysData.cpu_pct||0;
     const cpuBarEl=document.getElementById('sysCpuBar');
     const cpuPctEl=document.getElementById('sysCpuPct');
@@ -23034,6 +23327,36 @@ window.addEventListener('resize', () => {
 // Best-effort: query GitHub for the latest OTA tip once at boot (and when System
 // is opened). If a newer version exists, show the sidebar glance badge + System
 // banner and highlight the Update button. Failures are silent.
+// The Brew server announced an update or a restart of itself (extension server-notice): a tile
+// in the menu while it runs (15 minutes at most), and for one minute its result. phase: 0 building, 1 restarting,
+// 2 done, 3 failed, 4 rolled back.
+let brewNotice=null,brewNoticeTimer=null;
+function setBrewNotice(n){
+  const el=document.getElementById('srv-notice');
+  if(brewNoticeTimer){clearTimeout(brewNoticeTimer);brewNoticeTimer=null;}
+  brewNotice=n?{...n,at:Date.now()-(n.age_secs||0)*1000}:null;
+  if(!el)return;
+  const hide=()=>{brewNotice=null;el.style.display='none';};
+  if(!brewNotice)return hide();
+  const running=n.phase===0||n.phase===1;
+  const left=(running?900:60)*1000-(Date.now()-brewNotice.at);
+  if(left<=0)return hide();
+  const key=n.phase===0?'srvn_run':n.phase===1?(n.update?'srvn_run':'srvn_rst'):n.phase===2?(n.update?'srvn_done':'srvn_rdone'):n.phase===3?'srvn_fail':'srvn_roll';
+  el.classList.toggle('is-ok',n.phase===2);
+  el.classList.toggle('is-bad',n.phase===3||n.phase===4);
+  el.textContent='';
+  if(running){const sp=document.createElement('span');sp.className='srv-notice-spin';sp.textContent='⟳';el.appendChild(sp);}
+  el.appendChild(document.createTextNode((n.phase===2?'✓ ':'')+t(key)));
+  if(n.update&&n.to&&n.from!==n.to){
+    const v=document.createElement('span');v.className='srv-notice-ver';
+    v.textContent=(n.from?n.from+' → ':'')+n.to;el.appendChild(v);
+  }
+  if(n.phase===1&&n.update){
+    const v=document.createElement('span');v.className='srv-notice-ver';v.textContent=t('srvn_rst');el.appendChild(v);
+  }
+  el.style.display='block';
+  brewNoticeTimer=setTimeout(hide,left);
+}
 let otaChannelCache={channel:'installed',branch:'main'};
 let otaLastCheck=null;
 function applyUpdateCheckUi(d){
@@ -23203,7 +23526,75 @@ async function boot(){
   try{installCfgHelp();}catch{}
   // Defer GitHub OTA check — multi-request, used to stall a dashboard thread on every reload.
   setTimeout(()=>{ checkUpdate(); }, 12000);
-  maybeShowSetupWizard();
+  maybeShowSetupWizard().then(presenceLoginCheck);
+}
+
+// ── Presence check notice after login (Sebastian 2026-12-11) ───────────────
+// The presence check (D-LOCATION UPDATE COMMAND after silence) causes trouble with many radios.
+// A station that runs it, on any cell, live or saved (GET /api/presence-check), says so after
+// every login until the operator answers: "Switch off now" (setup.json presence_notice = off,
+// result read back from the station) or, after confirming the risk, "Keep it on" (keep_on).
+async function presenceStatus(){
+  const r=await fetch('/api/presence-check',{credentials:'same-origin',cache:'no-store'});
+  if(!r.ok)throw new Error(await r.text()||('HTTP '+r.status));
+  return r.json();
+}
+async function presenceLoginCheck(){
+  const wiz=document.getElementById('setup-wizard');
+  if(wiz&&wiz.classList.contains('open'))return;
+  let d;
+  try{d=await presenceStatus();}catch(e){return;}
+  // Only while it runs and nobody answered yet (setup.json presence_notice: off / keep_on).
+  if(!d||!d.active||d.answer)return;
+  // What switching it off means: a radio that is gone without signing off stays until the
+  // periodic registration check (periodic_registration_secs, T351) signs it off.
+  const per=d.periodic_secs;
+  const gone=per==null?'':per>0?t('presence_notice_gone').replace('{period}',presencePeriod(per)):t('presence_notice_gone_never');
+  setText('presence-modal-body',t('presence_notice_body').replace('{secs}',String(d.secs))+(gone?'\n\n'+gone:''));
+  setText('presence-modal-msg','');
+  document.getElementById('presence-modal-ack').checked=false;
+  presenceButtons(true);
+  document.getElementById('presence-modal').classList.add('open');
+}
+// Periodic registration interval as hours when it is whole hours, else minutes.
+function presencePeriod(secs){
+  return secs%3600===0?t('presence_period_h').replace('{n}',String(secs/3600)):t('presence_period_min').replace('{n}',String(Math.round(secs/60)));
+}
+// "Keep it on" only once the operator confirmed knowing the risk (and to switch it off first).
+function presenceButtons(on){
+  const ack=document.getElementById('presence-modal-ack');
+  document.getElementById('presence-modal-off').disabled=!on;
+  document.getElementById('presence-modal-keep').disabled=!on||!ack.checked;
+  ack.disabled=!on;
+}
+function presenceAckChanged(){presenceButtons(true);}
+async function presenceAnswer(answer){
+  const modal=document.getElementById('presence-modal');
+  if(answer==='keep_on'&&!document.getElementById('presence-modal-ack').checked)return;
+  presenceButtons(false);
+  if(answer==='off'){modal.classList.remove('open');await presenceSwitchOff();return;}
+  try{
+    const r=await fetch('/api/presence-check/answer',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({answer})});
+    if(!r.ok)throw new Error(await r.text()||('HTTP '+r.status));
+    modal.classList.remove('open');
+  }catch(e){
+    setText('presence-modal-msg',String(e));
+    presenceButtons(true);
+  }
+}
+async function presenceSwitchOff(){
+  try{
+    const r=await fetch('/api/presence-check/off',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:'{}'});
+    const txt=await r.text();
+    if(!r.ok){await dashAlert(t('presence_notice_title'),txt||('HTTP '+r.status));return;}
+    // A station that restarts to apply it may not answer at once: wait for it.
+    let d;
+    try{d=await presenceStatus();}catch(e){beginServiceRestartWait();return;}
+    if(!d.active){await dashAlert(t('presence_notice_done_title'),t('presence_notice_done'));return;}
+    // Saved as off but the station still runs it: it restarts to apply the saved config.
+    if(d.configured_secs===0){beginServiceRestartWait();return;}
+    await dashAlert(t('presence_notice_title'),t('presence_notice_still').replace('{run}',String(d.running_secs)).replace('{cfg}',String(d.configured_secs)));
+  }catch(e){await dashAlert(t('presence_notice_title'),String(e));}
 }
 
 // ── Setup wizard / Setup tab ────────────────────────────────────────────────
@@ -23997,5 +24388,31 @@ mod tests {
         let f = &f[..f.find("\n}\n").unwrap()];
         assert!(f.contains("'/api/setup/language'") && f.contains("'/api/service/restart'"), "stores, then restarts");
         assert_eq!(H.matches("sys_lang_confirm:").count(), 3, "en, de, es");
+    }
+
+    /// Sebastian 2026-12-11: after login, a station that runs the presence check says so and
+    /// offers to switch it off; only when the station reports it on, and read back afterwards.
+    #[test]
+    fn presence_check_notice_after_login() {
+        assert!(H.contains("maybeShowSetupWizard().then(presenceLoginCheck);"), "after the setup wizard");
+        let f = &H[H.find("async function presenceLoginCheck").unwrap()..];
+        let f = &f[..f.find("\n}\n").unwrap()];
+        assert!(f.contains("if(!d||!d.active||d.answer)return;"), "nothing shown while it is off or once answered");
+        assert!(f.contains("wiz.classList.contains('open')"), "not on top of the setup wizard");
+        let f = &H[H.find("async function presenceAnswer").unwrap()..];
+        let f = &f[..f.find("\n}\n").unwrap()];
+        assert!(f.contains("'/api/presence-check/answer'") && f.contains("JSON.stringify({answer})"), "keep on is stored");
+        assert!(f.contains("if(answer==='keep_on'&&!document.getElementById('presence-modal-ack').checked)return;"), "keep on only after the acknowledgement");
+        assert!(H.contains("document.getElementById('presence-modal-keep').disabled=!on||!ack.checked;"));
+        assert!(H.contains(r#"data-i18n="presence_notice_keep" disabled>"#), "disabled until ticked");
+        assert!(H.contains(r#"onclick="presenceAnswer('keep_on')""#) && H.contains(r#"onclick="presenceAnswer('off')""#));
+        let f = &H[H.find("async function presenceSwitchOff").unwrap()..];
+        let f = &f[..f.find("\n}\n").unwrap()];
+        assert!(f.contains("'/api/presence-check/off'") && f.contains("await presenceStatus()"), "switches off, then reads it back");
+        // Sebastian 2026-12-11: in every language of the dashboard.
+        for key in ["presence_notice_title", "presence_notice_body", "presence_notice_off", "presence_notice_keep", "presence_notice_ack", "presence_notice_done_title", "presence_notice_done", "presence_notice_still"] {
+            let n = H.matches(&format!("{key}:'")).count() + H.matches(&format!("\"{key}\": \"")).count();
+            assert_eq!(n, 8, "{key} in en, es, de, hu, ro, zh, pt, fr");
+        }
     }
 }

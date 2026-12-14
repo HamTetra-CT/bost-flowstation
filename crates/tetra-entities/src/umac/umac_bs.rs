@@ -33,7 +33,7 @@ use tetra_saps::tmv::{TmvConfigureReq, TmvUnitdataReqSlots};
 use tetra_saps::{SapMsg, SapMsgInner};
 
 use crate::lmac::components::scrambler;
-use crate::net_telemetry::{TelemetryEvent, channel::TelemetrySink};
+use crate::net_telemetry::{TelemetryEvent, channel::TelemetrySink, events::McchSlotInfo};
 use crate::umac::subcomp::bs_frag::BsFragger;
 use crate::umac::subcomp::bs_sched::{BsChannelScheduler, CarrierDownlinkMode, PrecomputedUmacPdus, TCH_S_CAP};
 use crate::umac::subcomp::fillbits;
@@ -77,10 +77,9 @@ pub struct UmacBs {
     /// has had a scheduler turn to leave the BS.
     pending_circuit_closes: HashMap<(u16, u8), PendingCircuitClose>,
     telemetry: Option<TelemetrySink>,
-    /// Opt-in control-role snapshots are read and emitted only on UMAC's owner thread.
     control_snapshots_enabled: bool,
+    control_snapshot_generation: u64,
     control_snapshot_last_emit: Option<Instant>,
-    control_snapshot_request_generation: u64,
     /// Air interface encryption (class 2), shared with the schedulers; `None` = clear cell.
     cipher: Option<std::sync::Arc<crate::aie::cipher::CellCipher>>,
     /// A planned security change (`StackState::air_change`): its downlink slot and the cipher from
@@ -169,50 +168,36 @@ impl UmacBs {
             pending_circuit_closes: HashMap::new(),
             telemetry,
             control_snapshots_enabled,
+            control_snapshot_generation: 0,
             control_snapshot_last_emit: None,
-            control_snapshot_request_generation: 0,
             encrypting_reported: std::collections::HashSet::new(),
             config_generation,
         }
     }
 
-    /// Read the actual scheduler roles after a UMAC tick, not configuration-derived slot
-    /// assumptions or a cross-thread cache. This reports control roles, not emitted RF power.
+    /// Report scheduler roles after the UMAC tick. The snapshot describes control slots,
+    /// independent of the current RF output power or a secondary carrier's use of TS1.
     fn publish_control_snapshot(&mut self, now: Instant) {
-        if !self.control_snapshots_enabled {
+        if !self.control_snapshots_enabled || self.config.retirement().is_some() {
             return;
         }
-        let Some(sink) = &self.telemetry else {
-            return;
-        };
+        let Some(sink) = &self.telemetry else { return };
         let generation = sink.radio_snapshot_generation();
-        let interval = if generation != self.control_snapshot_request_generation {
+        let interval = if generation != self.control_snapshot_generation {
             Duration::from_millis(200)
         } else {
             Duration::from_secs(5)
         };
-        if self
-            .control_snapshot_last_emit
-            .is_some_and(|last| now.saturating_duration_since(last) < interval)
-        {
+        if self.control_snapshot_last_emit.is_some_and(|last| now.saturating_duration_since(last) < interval) {
             return;
         }
         let mcch_slots = std::iter::once(&self.channel_scheduler)
-            .chain(self.secondary_channel_schedulers.iter())
-            .filter_map(|scheduler| {
-                scheduler.mcch_timeslot().map(|ts| crate::net_telemetry::events::McchSlotInfo {
-                    carrier_num: scheduler.carrier_num(),
-                    ts,
-                })
-            })
+            .chain(&self.secondary_channel_schedulers)
+            .filter_map(|scheduler| scheduler.mcch_timeslot().map(|ts| McchSlotInfo { carrier_num: scheduler.carrier_num(), ts }))
             .collect();
-        sink.send(TelemetryEvent::CellControlSnapshot {
-            cell: self.config.config().cell_id.0,
-            generation,
-            mcch_slots,
-        });
+        sink.send(TelemetryEvent::CellControlSnapshot { cell: sink.cell_id(), generation, mcch_slots });
         self.control_snapshot_last_emit = Some(now);
-        self.control_snapshot_request_generation = generation;
+        self.control_snapshot_generation = generation;
     }
 
     /// Replaces the cell's encryption context on UMAC and every scheduler. `new` sets it from the
@@ -235,8 +220,9 @@ impl UmacBs {
         }
         self.config_generation = generation;
         let c = self.config.config();
-        self.control_snapshots_enabled = c.telemetry.as_ref().is_some_and(|t| t.radio_state_snapshot);
         let precomps = Self::generate_precomps_for(&self.config, &c);
+        self.control_snapshots_enabled = c.telemetry.as_ref().is_some_and(|t| t.radio_state_snapshot);
+        self.control_snapshot_last_emit = None;
         let scrambling_code = scrambler::tetra_scramb_get_init(c.net.mcc, c.net.mnc, c.cell.colour_code);
         self.channel_scheduler.set_precomps(precomps.clone());
         self.channel_scheduler.set_scrambling_code(scrambling_code);
@@ -384,7 +370,7 @@ impl UmacBs {
     fn generate_precomps_for(config: &SharedConfig, c: &tetra_config::bluestation::StackConfig) -> PrecomputedUmacPdus {
 
         // Security part of the broadcast (AIE service bit, extended services element).
-        let (aie_service, mut ext_services) = crate::aie::sysinfo_security(crate::aie::effective(c));
+        let (aie_service, mut ext_services) = crate::aie::sysinfo_security_of(c);
         // Advertise the WAP-IP / data-priority service to Openwave terminals when the packet-data
         // gateway is enabled: the MSB of the extended-services section_data (spec §6.3). Driven by
         // the single WAP master switch so the advertisement always matches the running gateway.
@@ -1267,6 +1253,8 @@ impl UmacBs {
     fn note_encrypting(&mut self, addr: TetraAddress, encrypted: bool) {
         if encrypted && addr.ssi_type == SsiType::Issi && self.encrypting_reported.insert(addr.ssi) {
             tracing::info!("UMAC: ISSI {} is encrypting (first encrypted PDU under the negotiated cipher key)", addr.ssi);
+            // Let MM confirm a SwMI-initiated ciphering: the radio really does hold the key.
+            self.config.state_write().subscribers.set_encrypting_seen(addr.ssi, true);
             if let Some(sink) = &self.telemetry {
                 sink.send(TelemetryEvent::MsSecurity { issi: addr.ssi, authenticated: None, encrypting: Some(true) });
             }
@@ -2908,8 +2896,8 @@ impl UmacBs {
                 self.hangtime_ul_watch.remove(&(carrier_num, ts));
             }
 
-            // UlInactivityTimeout / TrafficUlActivity are UMAC→CMCE only
-            CallControl::UlInactivityTimeout { .. } | CallControl::TrafficUlActivity { .. } => {}
+            // UlInactivityTimeout / TrafficUlActivity (UMAC) and TalkerLeftCell (Brew) go to CMCE only
+            CallControl::UlInactivityTimeout { .. } | CallControl::TalkerLeftCell { .. } | CallControl::TrafficUlActivity { .. } => {}
 
             // NetworkCall* and NetworkCircuit* are for CMCE ↔ Brew, not UMAC
             CallControl::NetworkCallStart { .. }
@@ -2963,6 +2951,7 @@ impl TetraEntityTrait for UmacBs {
 
     fn set_config(&mut self, config: SharedConfig) {
         self.control_snapshots_enabled = config.config().telemetry.as_ref().is_some_and(|t| t.radio_state_snapshot);
+        self.control_snapshot_last_emit = None;
         self.config = config;
     }
 
@@ -3084,12 +3073,27 @@ fn pack_ul_acelp_bits(bits: &[u8]) -> Option<Vec<u8>> {
 }
 
 #[cfg(test)]
-#[path = "control_snapshot_tests.rs"]
-mod control_snapshot_tests;
-
-#[cfg(test)]
 mod live_carrier_tests {
     use super::*;
+
+    #[test]
+    fn live_reload_updates_the_control_snapshot_policy() {
+        let cfg = tetra_config::bluestation::from_toml_str(include_str!("../../../../example_config/config.toml")).unwrap();
+        let shared = SharedConfig::from_parts(cfg.clone(), None);
+        let mut umac = UmacBs::new(shared.clone(), None);
+        assert!(!umac.control_snapshots_enabled);
+
+        let mut reporting = cfg.clone();
+        let telemetry = toml::from_str("host='telemetry.example.net'\nport=443\nradio_state_snapshot=true").unwrap();
+        reporting.telemetry = Some(tetra_config::bluestation::sec_telemetry::apply_telemetry_patch(telemetry).unwrap());
+        shared.replace_config(reporting).unwrap();
+        umac.refresh_config();
+        assert!(umac.control_snapshots_enabled);
+
+        shared.replace_config(cfg).unwrap();
+        umac.refresh_config();
+        assert!(!umac.control_snapshots_enabled);
+    }
 
     /// A live carrier change: the secondary carrier's scheduler sends on the new number, the main
     /// carrier comes with the rebuilt broadcast PDUs.
@@ -3147,23 +3151,8 @@ mod live_carrier_tests {
         umac.follow_air_change();
         assert!(umac.next_air.is_none() && umac.cipher.is_some());
     }
-
-    #[test]
-    fn live_reload_updates_the_control_snapshot_policy() {
-        let cfg = tetra_config::bluestation::from_toml_str(include_str!("../../../../example_config/config.toml")).unwrap();
-        let shared = SharedConfig::from_parts(cfg.clone(), None);
-        let mut umac = UmacBs::new(shared.clone(), None);
-        assert!(!umac.control_snapshots_enabled);
-
-        let mut reporting = cfg.clone();
-        let telemetry = toml::from_str("host='telemetry.example.net'\nport=443\nradio_state_snapshot=true").unwrap();
-        reporting.telemetry = Some(tetra_config::bluestation::sec_telemetry::apply_telemetry_patch(telemetry).unwrap());
-        shared.replace_config(reporting).unwrap();
-        umac.refresh_config();
-        assert!(umac.control_snapshots_enabled);
-
-        shared.replace_config(cfg).unwrap();
-        umac.refresh_config();
-        assert!(!umac.control_snapshots_enabled);
-    }
 }
+
+#[cfg(test)]
+#[path = "control_snapshot_tests.rs"]
+mod control_snapshot_tests;

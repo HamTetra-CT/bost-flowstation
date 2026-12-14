@@ -20,6 +20,16 @@ suspends automatic reporting when it boots from a recovery configuration.
 
 ## Configure a receiver manually
 
+For a manual receiver the three options `radio_state_snapshot`,
+`report_link_latency` and `report_system_resources` are independent and
+default to `false`. Enable each one only if the receiver supports it.
+The last option also sends the SDR inventory in this build. The automatic
+HamTetra-CT profile enables all three options for its dedicated receiver.
+
+A [measured reference](rssi-reference.md) can add an estimated dBm value
+to the `MsRssi` JSON event. The raw `rssi_dbfs` field remains available
+with or without calibration. Radio snapshots retain the original dBFS value.
+
 Add the following section to the station configuration, using the hostname, port
 and credentials assigned by the telemetry service operator:
 

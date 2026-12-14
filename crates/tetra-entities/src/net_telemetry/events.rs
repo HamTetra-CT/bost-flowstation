@@ -320,6 +320,9 @@ pub enum TelemetryEvent {
     /// Open, registered SDRs by cell. A full replacement for this connection generation.
     /// Appended to preserve the discriminants and payloads of existing bitcode events.
     SdrInventorySnapshot { generation: u64, cells: Vec<SdrInventoryCell> },
+    /// The Brew server is being updated or restarted (extension `server-notice`). `phase`:
+    /// `net_brew::protocol::ServerNoticePhase`. Stays on the station (Telegram, dashboard); appended last for bitcode variant stability.
+    BrewServerNotice { seq: u64, started_ms: u64, update: bool, phase: u8, from: String, to: String },
 }
 
 #[derive(Debug, Clone, Encode, Decode, Serialize, Deserialize)]

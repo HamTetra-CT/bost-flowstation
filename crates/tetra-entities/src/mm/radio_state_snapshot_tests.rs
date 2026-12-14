@@ -36,13 +36,13 @@ fn radio_state_snapshot_is_opt_in_and_recovery_security_stays_unknown() {
     let mut disabled = station(false, 0, sink.clone());
     register(&mut disabled, 100);
     source.request_radio_snapshot();
-    disabled.publish_radio_state_snapshot(Instant::now(), true);
+    disabled.publish_radio_state_snapshot(Instant::now());
     assert!(next_snapshot(&source).is_none());
 
     let mut mm = station(true, 0, sink);
     register(&mut mm, 100);
     mm.auth_passed.insert(100, Instant::now()); // Gate cache must not become authentication proof.
-    mm.publish_radio_state_snapshot(Instant::now(), false);
+    mm.publish_radio_state_snapshot(Instant::now());
     let (_, radios) = next_snapshot(&source).unwrap();
     assert_eq!(radios.len(), 1);
     assert_eq!(radios[0].registration_encrypted, None);
@@ -64,14 +64,14 @@ fn radio_state_snapshot_reports_granted_energy_known_ciphering_and_relative_age(
     mm.config.state_write().subscribers.set_encrypted(200, true);
     mm.client_mgr.update_client_rssi(100, -33.5);
     let now = Instant::now();
-    mm.publish_radio_state_snapshot(now, false);
+    mm.publish_radio_state_snapshot(now);
     let (_, first) = next_snapshot(&source).unwrap();
     assert_eq!(first.iter().map(|r| r.issi).collect::<Vec<_>>(), vec![100, 200]);
     assert_eq!(first[0].energy_saving_mode, 1);
     assert_eq!(first[0].rssi_dbfs, Some(-33.5));
     assert_eq!(first[0].registration_encrypted, Some(false));
     assert_eq!(first[1].registration_encrypted, Some(true));
-    mm.publish_radio_state_snapshot(now + Duration::from_secs(5), false);
+    mm.publish_radio_state_snapshot(now + Duration::from_secs(5));
     let (_, later) = next_snapshot(&source).unwrap();
     assert_eq!(later[0].last_uplink_age_ms - first[0].last_uplink_age_ms, 5000);
 }
@@ -87,14 +87,14 @@ fn radio_state_snapshot_omits_deregistered_detached_and_nonfinite_signal() {
     mm.config.state_write().subscribers.deregister(300);
     mm.client_mgr.update_client_rssi(100, f32::NEG_INFINITY);
     let now = Instant::now();
-    mm.publish_radio_state_snapshot(now, false);
+    mm.publish_radio_state_snapshot(now);
     let (_, radios) = next_snapshot(&source).unwrap();
     assert_eq!(radios.len(), 1);
     assert_eq!(radios[0].issi, 100);
     assert_eq!(radios[0].rssi_dbfs, None);
     mm.client_mgr.remove_client(100);
     mm.config.state_write().subscribers.deregister(100);
-    mm.publish_radio_state_snapshot(now + Duration::from_secs(5), false);
+    mm.publish_radio_state_snapshot(now + Duration::from_secs(5));
     assert!(next_snapshot(&source).unwrap().1.is_empty());
 }
 
@@ -104,17 +104,18 @@ fn radio_state_snapshot_registration_without_rssi_refreshes_contact_but_local_ti
     let mut mm = station(true, 0, sink);
     register(&mut mm, 100);
     let now = Instant::now();
-    mm.publish_radio_state_snapshot(now, false);
+    mm.publish_radio_state_snapshot(now);
     let first_age = next_snapshot(&source).unwrap().1[0].last_uplink_age_ms;
     mm.client_mgr.reset_registration_timer_at(100, now + Duration::from_secs(5));
-    mm.publish_radio_state_snapshot(now + Duration::from_secs(5), false);
+    mm.publish_radio_state_snapshot(now + Duration::from_secs(5));
     assert_eq!(next_snapshot(&source).unwrap().1[0].last_uplink_age_ms, first_age + 5000);
     // This is the explicit contact hook used after an accepted location update, independent of RSSI.
     let received_at = now + Duration::from_secs(6);
     let previous_uplink = mm.client_mgr.get_client_by_issi(100).unwrap().last_uplink_time;
-    mm.client_mgr.note_accepted_registration(100, received_at);
+    mm.client_mgr.record_registration_uplink(100, received_at);
     assert_eq!(mm.client_mgr.get_client_by_issi(100).unwrap().last_uplink_time, previous_uplink);
-    mm.publish_radio_state_snapshot(received_at, true);
+    mm.radio_snapshot_dirty = true;
+    mm.publish_radio_state_snapshot(received_at);
     let radio = &next_snapshot(&source).unwrap().1[0];
     assert_eq!(radio.last_uplink_age_ms, 0);
     assert_eq!(radio.rssi_dbfs, None);
@@ -128,16 +129,47 @@ fn radio_state_snapshot_reconnect_request_reaches_each_cell_without_waiting_five
     register(&mut primary, 100);
     register(&mut secondary, 200);
     let now = Instant::now();
-    primary.publish_radio_state_snapshot(now, false);
-    secondary.publish_radio_state_snapshot(now, false);
+    primary.publish_radio_state_snapshot(now);
+    secondary.publish_radio_state_snapshot(now);
     while next_snapshot(&source).is_some() {}
     source.request_radio_snapshot();
-    primary.publish_radio_state_snapshot(now + Duration::from_millis(199), false);
+    primary.publish_radio_state_snapshot(now + Duration::from_millis(199));
     assert!(next_snapshot(&source).is_none());
-    primary.publish_radio_state_snapshot(now + Duration::from_millis(200), false);
-    secondary.publish_radio_state_snapshot(now + Duration::from_millis(200), false);
+    primary.publish_radio_state_snapshot(now + Duration::from_millis(200));
+    secondary.publish_radio_state_snapshot(now + Duration::from_millis(200));
     let a = next_snapshot(&source).unwrap();
     let b = next_snapshot(&source).unwrap();
     assert_eq!((a.0, a.1[0].issi), (0, 100));
     assert_eq!((b.0, b.1[0].issi), (1, 200));
+}
+
+#[test]
+fn radio_state_snapshot_clears_the_previous_cell_promptly_after_handover() {
+    let (sink, source) = telemetry_channel();
+    let mut previous = station(true, 1, sink);
+    register(&mut previous, 100);
+    let now = Instant::now();
+    previous.publish_radio_state_snapshot(now);
+    assert_eq!(next_snapshot(&source).unwrap().1[0].issi, 100);
+
+    let mut queue = MessageQueue::new();
+    previous.rx_prim(
+        &mut queue,
+        SapMsg {
+            sap: Sap::Control,
+            src: TetraEntity::Brew,
+            dest: TetraEntity::Mm,
+            msg: SapMsgInner::MmSubscriberUpdate(MmSubscriberUpdate {
+                issi: 100,
+                groups: Vec::new(),
+                action: BrewSubscriberAction::Deregister,
+            }),
+        },
+    );
+    previous.publish_radio_state_snapshot(now + Duration::from_millis(199));
+    assert!(next_snapshot(&source).is_none());
+    previous.publish_radio_state_snapshot(now + Duration::from_millis(200));
+    let (cell, radios) = next_snapshot(&source).unwrap();
+    assert_eq!(cell, 1);
+    assert!(radios.is_empty());
 }

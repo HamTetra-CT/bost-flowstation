@@ -100,6 +100,11 @@ impl TelemetrySink {
         self.snapshot_requests.load(Ordering::Relaxed)
     }
 
+    /// Cell identity placed on the wire, with cell zero for a standalone station.
+    pub fn cell_id(&self) -> u8 {
+        self.cell.unwrap_or(0)
+    }
+
     /// Push a telemetry event. Lock‑free and never blocks — the core loop must not be paced by a
     /// slow telemetry consumer. Fire‑and‑forget: silently drops if the receiver is gone, and
     /// drops the newest event (counted) if the queue is full.
