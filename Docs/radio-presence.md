@@ -16,6 +16,20 @@ the config file.
 > default of 30 seconds. Leave the check off, or use a long interval, if radios behave like
 > that.
 
+After every login the dashboard asks `GET /api/presence-check` whether the check runs on any
+cell (running station or saved config, including a `[[cells]]` entry's own value) and whether the
+operator already answered (`setup.json` `presence_notice`). While it runs and is not answered, a
+warning recommends switching it off. "Switch off now" (`POST /api/presence-check/off`) writes
+`presence_check_secs = 0` in `[cell_info]`, removes the per-cell values, applies it live (or
+restarts when other saved changes need it), stores `presence_notice = "off"` and the dashboard
+reads the result back. "Keep it on" needs the acknowledgement ticked (errors can occur; switch the
+check off first when they do) and stores `"keep_on"` (`POST /api/presence-check/answer`; `{"answer":
+null}` asks again). The warning also says what switching it off means: a radio that loses the connection
+without signing off stays registered until the periodic registration check signs it off, every
+`periodic_registration_secs` (`periodic_secs` in the answer: the longest of the cells, from the running
+station or else the saved config; 0 = periodic registration off, such a radio stays), shown in hours
+or minutes.
+
 - `cell_info.presence_check_secs` is the time after the last accepted registration or
   decoded uplink. `0` (the default) disables these additional checks. Non-zero
   values are clamped to 5–3600 seconds.
@@ -49,13 +63,23 @@ channel use and terminal battery consumption; validate the actual fleet before
 changing a larger deployment.
 
 An unanswered check also reaches the Brew server: the station sends DEAFFILIATE and
-DEREGISTER for the radio, so a network such as TetraPack takes it out of its groups. The radio
-is checked again after the next `presence_check_secs`; when it answers, it is registered there
-again with its groups (simulation `sim_missed_presence_check_drops_the_radio_at_brew_until_it_answers_again`
-in `mm_bs.rs`: one missed check = about 30 + 30 s until the drop, back at the next answered
-check). A radio the station keeps missing (for example one it can hear but whose uplink does not
-reach the station) stays deregistered at the server until it answers or transmits. Set
-`presence_check_secs = 0` to rule the check out while looking into missing network calls.
+DEREGISTER for the radio, so a network such as TetraPack takes it out of its groups.
+
+A radio marked unavailable is still checked for ten minutes after that
+(`UNAVAILABLE_RETRY_WINDOW` in `mm_bs.rs`), every `presence_check_secs` plus the response
+grace. Within its registered area a radio that was out of coverage for a moment returns
+without registering (TS 100 392-2 clause 18.3.4.7.1a), and the SwMI may command a registration
+at any time (clause 16.4.3); when the radio answers, it is registered at the station and the
+server again with its groups (simulation
+`sim_missed_presence_check_drops_the_radio_at_brew_until_it_answers_again`: one missed check =
+about 30 + 30 s until the drop, back at the next answered check). A missing answer to these
+follow-up checks is the normal case and is logged at INFO, not as a retransmission warning.
+
+After the ten minutes the radio is left alone, so a switched-off radio is not commanded for
+ever (simulation `sim_switched_off_radio_is_asked_for_ten_minutes_after_the_drop_and_then_left_alone`).
+It comes back when it registers on its own (switched on, another cell) or when the station
+hears it on the uplink and prompts it to register. Set `presence_check_secs = 0` to rule the
+check out while looking into missing network calls.
 
 Presence is tracked by ISSI. Multiple physical radios using the same ISSI cannot be
 distinguished by this registry; a response from either confirms that ISSI's presence.
@@ -65,7 +89,12 @@ distinguished by this registry; a response from either confirms that ISSI's pres
 Commands are limited to one per TDMA frame and observe known energy-economy wake
 windows, with a bounded six-second fallback for a stale window. Independent checks
 request no group report, so they do not make a radio discard existing affiliations.
-They preserve the ciphering parameters agreed at registration.
+They preserve the ciphering parameters agreed at registration. With authentication on,
+the radio's answer (a demand location update) is challenged again only once
+`periodic_registration_secs` has passed since its last authentication, provided it
+arrives encrypted under the key the radio already holds; in a class 3 cell every
+challenge replaces the DCK, so checks every few seconds would otherwise re-key the
+radio each time (EN 300 392-7 clause 4.4.2.0).
 
 Checks are deferred during authentication/OTAR and for individual calls, including
 setup/ringing, as well as radios affiliated to an active group call. A receiver on a

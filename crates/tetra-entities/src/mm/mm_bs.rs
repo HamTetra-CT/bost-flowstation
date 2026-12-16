@@ -4,11 +4,11 @@ use std::path::PathBuf;
 use crate::mm::components::recovery_cache::{RecoveryCache, TerminalRecord};
 use crate::mm::components::visitors::{GroupForm, Visitors};
 use crate::net_control::{ControlCommand, ControlEndpoint};
-use crate::net_telemetry::channel::TelemetrySink;
+use crate::net_telemetry::{TelemetryEvent, channel::TelemetrySink, events::RadioStateInfo};
 use crate::{MessageQueue, TetraEntityTrait, net_brew};
 use tetra_config::bluestation::{Mni, SharedConfig};
 use tetra_core::tetra_entities::TetraEntity;
-use tetra_core::tx_receipt::TxReporter;
+use tetra_core::tx_receipt::{TxReporter, TxState};
 use tetra_core::{BitBuffer, Layer2Service, Sap, TdmaTime, TetraAddress, unimplemented_log};
 use tetra_saps::control::brew::{BrewSubscriberAction, MmSubscriberUpdate};
 use tetra_saps::control::call_control::CallControl;
@@ -42,6 +42,7 @@ use tetra_pdus::mm::pdus::u_attach_detach_group_identity::UAttachDetachGroupIden
 use tetra_pdus::mm::pdus::u_attach_detach_group_identity_acknowledgement::UAttachDetachGroupIdentityAcknowledgement;
 use tetra_pdus::mm::pdus::u_itsi_detach::UItsiDetach;
 use tetra_pdus::mm::pdus::u_location_update_demand::ULocationUpdateDemand;
+use tetra_pdus::mm::pdus::disable::{UDisableStatus, d_disable_subscription, d_enable_subscription};
 use tetra_pdus::mm::pdus::u_mm_status::UMmStatus;
 use tetra_pdus::mm::pdus::u_tei_provide::UTeiProvide;
 use std::time::{Duration, Instant};
@@ -61,6 +62,9 @@ use tetra_security::taa1::{ta41, ta51};
 
 /// Group identity detachment downlink "Temporary 1 detachment" (TS 100 392-2 table 16.52).
 const GROUP_DETACHMENT_TEMPORARY_1: u8 = 1;
+/// How long a radio that a missed check marked unavailable is still asked to register, so a
+/// radio back from a short coverage gap is found again without transmitting first.
+const UNAVAILABLE_RETRY_WINDOW: Duration = Duration::from_secs(600);
 
 /// A challenge in flight (EN 300 392-7 clause 4.1.2).
 struct PendingAuth {
@@ -107,6 +111,10 @@ const AUTH_PASS_GRACE: Duration = Duration::from_secs(5);
 /// Motorola) follow an accepted demand location update at once with their own roaming update and
 /// ignore a second challenge; the held update was then never answered.
 const REAUTH_HOLDOFF_ENCRYPTED: Duration = T354;
+
+/// How long a radio ciphered by SwMI initiative has to send its first encrypted uplink PDU before
+/// MM concludes it holds no usable SCK and returns it to clear.
+const INFRA_CIPHER_CONFIRM: Duration = Duration::from_secs(20);
 /// How long to wait for U-OTAR SCK RESULT after an individually addressed provide.
 const T_OTAR_RESULT: Duration = Duration::from_secs(30);
 fn now_ms() -> u64 {
@@ -157,10 +165,14 @@ pub struct MmBs {
     /// `None` once the cell is retired by a live reload.
     cell_identity: Option<tetra_config::bluestation::CellIdentity>,
     registration_probe_receipts: HashMap<u32, tetra_core::tx_receipt::TxReporter>,
+    /// When a missed check marked a radio unavailable. It is still asked for
+    /// `UNAVAILABLE_RETRY_WINDOW` after that, see `drive_registration_checks`.
+    presence_dropped_at: HashMap<u32, Instant>,
+    radio_snapshots_enabled: bool,
+    radio_snapshot_config_generation: u64,
+    radio_snapshot_generation: u64,
     radio_snapshot_last_emit: Option<Instant>,
     radio_snapshot_dirty: bool,
-    radio_snapshot_request_generation: u64,
-    radio_snapshots_enabled: bool,
 
     // ── Air-interface security (EN 300 392-7) ──────────────────────────────────────────────
     /// Radios we have challenged and are waiting on (U-AUTHENTICATION RESPONSE / RESULT).
@@ -169,6 +181,9 @@ pub struct MmBs {
     auth_passed: HashMap<u32, Instant>,
     /// When each radio last completed authentication as part of a registration.
     registration_authenticated: HashMap<u32, Instant>,
+    /// Radios whose held registration was just authenticated: their accept carries R1 in the
+    /// Authentication downlink (EN 300 392-7 clause A.7.1), whatever the security class.
+    r1_for_accept: HashMap<u32, Instant>,
     /// Newly authenticated DCKs; published to MAC only at the acknowledgement boundary.
     dck: HashMap<u32, SecCipherKey>,
     auth_result_pending: HashMap<u32, PendingAuthResult>,
@@ -180,6 +195,15 @@ pub struct MmBs {
     pending_ciphering: HashMap<u32, PendingCiphering>,
     /// Transport mode of the current registration, independent of the old active DCK.
     registration_encryption: HashMap<u32, bool>,
+    /// Radios whose pending accept ciphers them by SwMI initiative (they registered with cipher
+    /// control off); moved to `infra_cipher_watch` when that ciphering is activated.
+    infra_cipher_pending: HashSet<u32>,
+    /// SwMI-initiated ciphering activated at this instant and not yet confirmed by an encrypted
+    /// uplink PDU; dropped back to clear after `INFRA_CIPHER_CONFIRM`.
+    infra_cipher_watch: HashMap<u32, Instant>,
+    /// Radios that did not take up SwMI-initiated ciphering: left clear until their next ITSI
+    /// attach, so a keyless radio is not pushed into the dark again every registration.
+    infra_cipher_declined: HashSet<u32>,
 
     // â”€â”€ Restart recovery â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     /// On-disk cache of known terminals. `Some` only after `init_recovery` runs (i.e. when the
@@ -288,13 +312,16 @@ impl MmBs {
             la_change_pending: VecDeque::new(),
             la_change_last_frame: None,
             registration_probe_receipts: HashMap::new(),
+            presence_dropped_at: HashMap::new(),
+            radio_snapshots_enabled,
+            radio_snapshot_config_generation: la_generation,
+            radio_snapshot_generation: 0,
             radio_snapshot_last_emit: None,
             radio_snapshot_dirty: false,
-            radio_snapshot_request_generation: 0,
-            radio_snapshots_enabled,
             auth_pending: HashMap::new(),
             auth_passed: HashMap::new(),
             registration_authenticated: HashMap::new(),
+            r1_for_accept: HashMap::new(),
             dck: HashMap::new(),
             auth_result_pending: HashMap::new(),
             auth_ack_pending: HashMap::new(),
@@ -302,6 +329,9 @@ impl MmBs {
             otar_pending: HashMap::new(),
             pending_ciphering: HashMap::new(),
             registration_encryption: HashMap::new(),
+            infra_cipher_pending: HashSet::new(),
+            infra_cipher_watch: HashMap::new(),
+            infra_cipher_declined: HashSet::new(),
             recovery: None,
             recovery_pending: VecDeque::new(),
             recovery_attempts: HashMap::new(),
@@ -395,10 +425,19 @@ impl MmBs {
             self.config.state_write().sc3_dcks.remove(&issi);
         }
         let _ = self.client_mgr.set_client_ciphering(issi, ciphering);
+        self.radio_snapshot_dirty = true;
         self.config
             .state_write()
             .subscribers
             .set_encrypted(issi, ciphering.is_some());
+        // SwMI-initiated ciphering just went live: give the radio INFRA_CIPHER_CONFIRM to show an
+        // encrypted uplink PDU, or it goes back to clear (see process_pending_ciphering).
+        if ciphering.is_some() && self.infra_cipher_pending.remove(&issi) {
+            self.config.state_write().subscribers.set_encrypting_seen(issi, false);
+            self.infra_cipher_watch.insert(issi, Instant::now());
+        } else if ciphering.is_none() {
+            self.infra_cipher_watch.remove(&issi);
+        }
 
         match ciphering {
             Some(params) => tracing::info!(
@@ -450,13 +489,24 @@ impl MmBs {
         );
     }
 
+    /// An SC3 accept carries R1 (Authentication downlink) and with it the DCK switch. "The new
+    /// DCK shall be considered valid after the last repeat of the PDU containing the result R1"
+    /// (EN 300 392-7 clause 4.5.5.1): a radio that took the accept but whose LLC ACK was lost
+    /// already runs the new DCK, so the station follows once LLC has spent its repeats.
+    fn r1_accept_repeats_spent(pending: &PendingCiphering) -> bool {
+        pending.ciphering.is_some_and(|c| c.class3)
+            && pending.dck.is_some()
+            && pending.reporter.get_state() == TxState::Lost
+    }
+
     /// Commit acknowledged ciphering changes and discard stale ones without changing state.
     fn process_pending_ciphering(&mut self) {
         let mut acknowledged = Vec::new();
         let mut expired = Vec::new();
 
         for (&issi, pending) in &self.pending_ciphering {
-            if pending.reporter.is_acknowledged() && !pending.awaiting_group_report && pending.started.elapsed() < CIPHERING_ACK_TIMEOUT {
+            let done = pending.reporter.is_acknowledged() || Self::r1_accept_repeats_spent(pending);
+            if done && !pending.awaiting_group_report && pending.started.elapsed() < CIPHERING_ACK_TIMEOUT {
                 acknowledged.push(issi);
             } else if pending.started.elapsed() >= CIPHERING_ACK_TIMEOUT {
                 expired.push(issi);
@@ -466,6 +516,12 @@ impl MmBs {
         for issi in acknowledged {
             self.registration_encryption.remove(&issi);
             if let Some(pending) = self.pending_ciphering.remove(&issi) {
+                if !pending.reporter.is_acknowledged() {
+                    tracing::warn!(
+                        "MM: ISSI {} sent no LLC ACK for the D-LOCATION UPDATE ACCEPT carrying R1; switching to the new DCK after its last repeat (EN 300 392-7 clause 4.5.5.1)",
+                        issi
+                    );
+                }
                 self.apply_ciphering_state(issi, pending.ciphering, pending.dck.as_ref());
             }
         }
@@ -484,6 +540,32 @@ impl MmBs {
             }
         }
         self.group_report_in_flight.retain(|_, started| started.elapsed() < CIPHERING_ACK_TIMEOUT);
+
+        // SwMI-initiated ciphering: confirmed by the first encrypted uplink PDU, otherwise the
+        // radio evidently has no usable key and is returned to clear so it is not left deaf.
+        let mut confirmed = Vec::new();
+        let mut declined = Vec::new();
+        for (&issi, started) in &self.infra_cipher_watch {
+            if self.config.state_read().subscribers.encrypting_seen(issi) {
+                confirmed.push(issi);
+            } else if started.elapsed() >= INFRA_CIPHER_CONFIRM {
+                declined.push(issi);
+            }
+        }
+        for issi in confirmed {
+            self.infra_cipher_watch.remove(&issi);
+            tracing::info!("MM: ISSI {} took up SwMI-initiated ciphering (encrypted uplink seen)", issi);
+        }
+        for issi in declined {
+            self.infra_cipher_watch.remove(&issi);
+            self.infra_cipher_declined.insert(issi);
+            tracing::warn!(
+                "MM: ISSI {} sent nothing encrypted within {:?} of SwMI-initiated ciphering — it has no usable SCK; back to clear until its next ITSI attach",
+                issi,
+                INFRA_CIPHER_CONFIRM
+            );
+            self.apply_ciphering_state(issi, None, None);
+        }
     }
 
     /// Mark the recovery cache dirty (a flush is debounced from tick_start). No-op when recovery
@@ -811,6 +893,11 @@ impl MmBs {
         self.config.state_read().active_call_ts.keys().copied().collect()
     }
 
+    fn deregister_subscriber(&mut self, issi: u32) {
+        self.config.state_write().subscribers.deregister(issi);
+        self.radio_snapshot_dirty = true;
+    }
+
     /// Discard per-ISSI state from an ended registration. An LLC ACK, group
     /// report, or OTAR result belonging to the old session must never be able
     /// to finish or change the next registration for the same ISSI.
@@ -818,6 +905,9 @@ impl MmBs {
         self.auth_pending.remove(&issi);
         self.auth_passed.remove(&issi);
         self.registration_authenticated.remove(&issi);
+        self.infra_cipher_pending.remove(&issi);
+        self.infra_cipher_watch.remove(&issi);
+        self.infra_cipher_declined.remove(&issi);
         self.dck.remove(&issi);
         self.auth_result_pending.remove(&issi);
         self.auth_ack_pending.remove(&issi);
@@ -878,7 +968,7 @@ impl MmBs {
         self.clear_registration_transients(ssi);
         let detached_client = self.client_mgr.remove_client(ssi);
         if let Some(client) = detached_client {
-            self.config.state_write().subscribers.deregister(ssi);
+            self.deregister_subscriber(ssi);
             if !client.groups.is_empty() {
                 let groups: Vec<u32> = client.groups.iter().copied().collect();
                 self.emit_subscriber_update(_queue, ssi, groups, BrewSubscriberAction::Deaffiliate);
@@ -1059,7 +1149,7 @@ impl MmBs {
                 self.clear_registration_transients(issi);
                 let detached = self.client_mgr.remove_client(issi);
                 if let Some(client) = detached {
-                    self.config.state_write().subscribers.deregister(issi);
+                    self.deregister_subscriber(issi);
                     if !client.groups.is_empty() {
                         let groups: Vec<u32> = client.groups.iter().copied().collect();
                         self.emit_subscriber_update(queue, issi, groups, BrewSubscriberAction::Deaffiliate);
@@ -1127,11 +1217,18 @@ impl MmBs {
 
         // Air interface encryption (EN 300 392-7 clause 6.5): class 2 radios register with the
         // cell's SCK; radios without AIE register in clear (mixed cell).
+        // A fresh ITSI attach gives a radio that declined SwMI-initiated ciphering another go
+        // (it may have been keyed in between).
+        if pdu.location_update_type == LocationUpdateType::ItsiAttach {
+            self.infra_cipher_declined.remove(&issi);
+        }
         let (ciphering, preferred) = {
             let cfg = self.config.config();
             let aie = crate::aie::effective(&cfg);
+            let ms_sck_capable = pdu.class_of_ms.as_ref().is_some_and(|c| c.sck_encryption);
+            let swmi_initiated = cfg.security.swmi_initiated_ciphering && !self.infra_cipher_declined.contains(&issi);
             (
-                crate::aie::registration_decision(aie, pdu.cipher_control, pdu.ciphering_parameters),
+                crate::aie::registration_decision(aie, pdu.cipher_control, pdu.ciphering_parameters, ms_sck_capable, swmi_initiated),
                 aie.map(crate::aie::preferred_parameters),
             )
         };
@@ -1195,7 +1292,7 @@ impl MmBs {
         if !self.client_mgr.client_is_known(issi) {
             let protected = self.call_protected_issis();
             for evicted in self.client_mgr.enforce_client_cap(&protected) {
-                self.config.state_write().subscribers.deregister(evicted);
+                self.deregister_subscriber(evicted);
                 self.emit_subscriber_update(queue, evicted, Vec::new(), BrewSubscriberAction::Deregister);
             }
             if self.client_mgr.at_capacity() {
@@ -1352,6 +1449,7 @@ impl MmBs {
             if let Some(list) = accepted_groups.as_mut() {
                 self.address_groups_for(issi, list, &forms, true);
             }
+            self.forget_refused_shared(issi, &refused_gid);
             self.address_groups_for(issi, &mut refused_gid, &forms, false);
             if any_refused {
                 accepted_groups.get_or_insert_with(Vec::new).extend(refused_gid);
@@ -1470,12 +1568,34 @@ impl MmBs {
             self.cck_pending.insert(issi, Instant::now());
             self.sc3_cck(issi, "registration_sent");
             Some(AuthenticationDownlink { r1: true, tei_request: false, cck: Some(cck) })
+        } else if self.r1_for_accept.remove(&issi).is_some_and(|at| at.elapsed() < AUTH_PASS_GRACE) {
+            // Class 1 / 2: the authentication combined with this registration is reported here
+            // too, "appended to D-LOCATION UPDATE ACCEPT to inform the MS about the result of an
+            // authentication procedure which has been combined with registration" (EN 300 392-7
+            // clause A.7.1, Figure 4.27); no cipher key travels with it.
+            Some(AuthenticationDownlink { r1: true, tei_request: false, cck: None })
         } else { None };
-        // No Security downlink element (EN 300 392-7 clause A.7.3, Table A.35a). It carries the
-        // authentication result R1 and information request flags, not the ciphering parameters, and
-        // the SwMI "shall only send" it to an MS known to support it (clauses 4.4, 4.4a). Filled with
-        // the 10-bit ciphering parameters it told an SC3 radio R1 = 0 (authentication failed) next to
-        // the Authentication downlink's R1 = 1 (why Motorola radios stopped registering).
+        // Security downlink element (EN 300 392-7 clause A.7.3, Table A.35a): it carries the
+        // authentication result R1 and information request flags, and the SwMI "shall only send"
+        // it to an MS known to support it (clauses 4.4, 4.4a). Filled with the 10-bit ciphering
+        // parameters it told an SC3 radio R1 = 0 next to the Authentication downlink's R1 = 1 and
+        // broke Motorola registrations (v0.6.3), so it is normally absent. The one exception is a
+        // SwMI-initiated ciphering (`[security] swmi_initiated_ciphering`, radio registered with
+        // cipher control off): that radio asked for nothing, and this element carrying the cell's
+        // ciphering parameters is what made such a terminal (Hytera PT580H) switch its SCK on.
+        // Radios that request ciphering themselves never take this path.
+        let infra_initiated = !pdu.cipher_control && ciphering.is_some_and(|c| !c.class3);
+        let security_downlink = if infra_initiated {
+            self.infra_cipher_pending.insert(issi);
+            ciphering.map(|params| tetra_core::typed_pdu_fields::Type3FieldGeneric {
+                field_id: 3, // MmType34ElemIdDl::SecurityDownlink
+                len: 10,
+                data: params.to_bits() as u128,
+            })
+        } else {
+            self.infra_cipher_pending.remove(&issi);
+            None
+        };
         // Build D-LOCATION UPDATE ACCEPT pdu
         let pdu_response = DLocationUpdateAccept {
             location_update_accept_type: accept_type,
@@ -1485,7 +1605,7 @@ impl MmBs {
             energy_saving_information: esi,
             scch_information_and_distribution_on_18th_frame: scch_info,
             new_registered_area: None,
-            security_downlink: None,
+            security_downlink,
             group_identity_location_accept: gila,
             default_group_attachment_lifetime: None,
             authentication_downlink,
@@ -1593,39 +1713,33 @@ impl MmBs {
             tracing::info!("Sending D-LOCATION UPDATE COMMAND to returning MS {} to request group report", issi);
             self.send_d_location_update_command(queue, issi, handle);
         }
-        let observed_at = Instant::now();
-        self.client_mgr.note_accepted_registration(issi, observed_at);
-        self.publish_radio_state_snapshot(observed_at, true);
+        self.client_mgr.record_registration_uplink(issi, Instant::now());
+        self.radio_snapshot_dirty = true;
     }
 
-    /// Read only on MM's owner thread. A reconnect sends a generation request through the
-    /// telemetry channel, never a cross-thread read of client_mgr or a stale snapshot replay.
-    fn publish_radio_state_snapshot(&mut self, now: Instant, changed: bool) {
-        if !self.radio_snapshots_enabled {
-            return;
-        }
-        let Some(sink) = &self.telemetry else {
-            return;
-        };
-        let cell = self.config.config().cell_id.0;
-        let generation = sink.radio_snapshot_generation();
-        if generation != self.radio_snapshot_request_generation {
-            self.radio_snapshot_request_generation = generation;
+    /// Publish current client state on the MM owner thread. Reconnect requests and bursts of
+    /// accepted registrations are coalesced without changing any RF or registration timers.
+    fn publish_radio_state_snapshot(&mut self, now: Instant) {
+        let config_generation = self.config.config_generation();
+        if config_generation != self.radio_snapshot_config_generation {
+            self.radio_snapshot_config_generation = config_generation;
+            self.radio_snapshots_enabled = self.config.config().telemetry.as_ref().is_some_and(|t| t.radio_state_snapshot);
             self.radio_snapshot_dirty = true;
         }
-        self.radio_snapshot_dirty |= changed;
-        // Coalesce a registration burst; reconnect and registration changes wait at most 200 ms.
-        let interval = if self.radio_snapshot_dirty {
+        if !self.radio_snapshots_enabled || self.config.retirement().is_some() {
+            return;
+        }
+        let Some(sink) = &self.telemetry else { return };
+        let generation = sink.radio_snapshot_generation();
+        let interval = if self.radio_snapshot_dirty || generation != self.radio_snapshot_generation {
             Duration::from_millis(200)
         } else {
             Duration::from_secs(5)
         };
-        if self
-            .radio_snapshot_last_emit
-            .is_some_and(|last| now.saturating_duration_since(last) < interval)
-        {
+        if self.radio_snapshot_last_emit.is_some_and(|last| now.saturating_duration_since(last) < interval) {
             return;
         }
+        let cell = sink.cell_id();
         let state = self.config.state_read();
         let mut radios: Vec<_> = self
             .client_mgr
@@ -1636,32 +1750,27 @@ impl MmBs {
                 if client.state != MmClientState::Attached || !state.subscribers.is_registered(issi) {
                     return None;
                 }
-                let last_contact_at = client
-                    .last_accepted_registration_at
-                    .map_or(client.last_uplink_time, |registration_at| registration_at.max(client.last_uplink_time));
-                Some(crate::net_telemetry::events::RadioStateInfo {
+                let last_uplink = client
+                    .last_registration_uplink_time
+                    .map_or(client.last_uplink_time, |registration| registration.max(client.last_uplink_time));
+                Some(RadioStateInfo {
                     issi,
                     energy_saving_mode: client.energy_saving_mode as u8,
                     rssi_dbfs: client.last_rssi.filter(|value| value.is_finite()),
-                    last_uplink_age_ms: now
-                        .saturating_duration_since(last_contact_at)
-                        .as_millis()
-                        .min(u64::MAX as u128) as u64,
-                    // auth_passed is a consumed, 5-second gate cache and can include optional
-                    // unauthenticated acceptance. It is not a registration-scoped proof.
+                    last_uplink_age_ms: now.saturating_duration_since(last_uplink).as_millis().min(u64::MAX as u128) as u64,
+                    // Authentication gates and reauthentication holdoffs are not durable proof
+                    // for this registration. A positive MsSecurity observation is separate.
                     authenticated: None,
-                    registration_encrypted: if client.ciphering_known {
-                        state.subscribers.encrypted(issi)
-                    } else {
-                        None
-                    },
+                    // A live return to class 1 updates the registry without replacing client.ciphering.
+                    registration_encrypted: if client.ciphering_known { state.subscribers.encrypted(issi) } else { None },
                 })
             })
             .collect();
         drop(state);
         radios.sort_unstable_by_key(|radio| radio.issi);
-        sink.send(crate::net_telemetry::TelemetryEvent::RadioStateSnapshot { cell, generation, radios });
+        sink.send(TelemetryEvent::RadioStateSnapshot { cell, generation, radios });
         self.radio_snapshot_last_emit = Some(now);
+        self.radio_snapshot_generation = generation;
         self.radio_snapshot_dirty = false;
     }
 
@@ -1776,6 +1885,78 @@ impl MmBs {
     fn mirror_ee_cycle_to_registry(&self, issi: u32, esm: EnergySavingMode) {
         let cycle = crate::mm::components::client_state::ee_cycle_frames(esm);
         self.config.state_write().subscribers.set_ee_cycle_frames(issi, cycle);
+    }
+
+    /// Stun or unstun `issi`. The mark is set whether or not the radio is here, so a radio that
+    /// turns up is not served; the PDU goes out only to a radio registered on this cell.
+    fn do_ms_disable(&mut self, queue: &mut MessageQueue, issi: u32, disable: bool) {
+        {
+            let mut state = self.config.state_write();
+            if disable {
+                state.disabled_issis.insert(issi);
+            } else {
+                state.disabled_issis.remove(&issi);
+            }
+        }
+        if self.client_mgr.get_client_by_issi(issi).is_none() {
+            return;
+        }
+        let cfg = self.config.config();
+        let mni = ((cfg.net.mcc as u32) << 14) | cfg.net.mnc as u32;
+        let mut sdu = BitBuffer::new_autoexpand(64);
+        if disable {
+            d_disable_subscription(&mut sdu, mni, issi);
+        } else {
+            d_enable_subscription(&mut sdu, mni, issi);
+        }
+        sdu.seek(0);
+        tracing::info!("MM: {} ISSI {}", if disable { "D-DISABLE (temporary) to" } else { "D-ENABLE to" }, issi);
+        queue.push_back(SapMsg {
+            sap: Sap::LmmSap,
+            src: TetraEntity::Mm,
+            dest: TetraEntity::Mle,
+            msg: SapMsgInner::LmmMleUnitdataReq(LmmMleUnitdataReq {
+                sdu,
+                handle: 0,
+                address: TetraAddress::issi(issi),
+                layer2service: Layer2Service::Acknowledged,
+                stealing_permission: false,
+                stealing_repeats_flag: false,
+                encryption_flag: false,
+                encryption_override: None,
+                is_null_pdu: false,
+                tx_reporter: None,
+            }),
+        });
+    }
+
+    fn rx_u_disable_status(&mut self, queue: &mut MessageQueue, mut message: SapMsg) {
+        let SapMsgInner::LmmMleUnitdataInd(prim) = &mut message.msg else {
+            tracing::error!("BUG: unexpected message or state -- routing error");
+            return;
+        };
+        let pdu = match UDisableStatus::from_bitbuf(&mut prim.sdu) {
+            Ok(pdu) => pdu,
+            Err(e) => {
+                tracing::warn!("Failed parsing UDisableStatus: {:?} {}", e, prim.sdu.dump_bin());
+                return;
+            }
+        };
+        let issi = prim.received_address.ssi;
+        tracing::info!("MM: U-DISABLE STATUS from ISSI {}: {:?}", issi, pdu);
+        if !(net_brew::is_active(&self.config) || net_brew::is_site_linked(&self.config)) {
+            return;
+        }
+        queue.push_back(SapMsg {
+            sap: Sap::Control,
+            src: TetraEntity::Mm,
+            dest: TetraEntity::Brew,
+            msg: SapMsgInner::MsDisableReport {
+                issi,
+                disabled: pdu.subscription_status != 0 || pdu.equipment_status != 0,
+                result: pdu.result,
+            },
+        });
     }
 
     fn rx_u_mm_status(&mut self, queue: &mut MessageQueue, mut message: SapMsg) {
@@ -1982,7 +2163,11 @@ impl MmBs {
     /// A visitor's group identity uplink (clause 16.8.7) in this station's group ids: a group
     /// of this network keeps its GSSI (GIAT 0, or GIAT 1 with this network's MNI); a group of
     /// the visitor's home network named by GSSI + address extension (GIAT 1) gets a (V)GSSI
-    /// (allocated on attachment); a (V)GSSI (GIAT 2) stands for itself. The map remembers how
+    /// (allocated on attachment); a (V)GSSI (GIAT 2) stands for itself. Where the Brew server
+    /// takes this cell's network as its own (`same_network`), group g of the server's network
+    /// is this cell's group g: its (V)GSSI is the GSSI g, so the visitor and the radios of
+    /// this cell are in one group (EN 300 392-1 clause 7.2.2: the visited network exchanges
+    /// the (V)GSSI; one SSI stands for one group here, clause 7.2.3). The map remembers how
     /// each group was named so the downlink answers in the form the clause asks for. Groups of
     /// a third network and unknown (V)GSSIs are left out (logged). Radios of this network are
     /// passed through unchanged.
@@ -1997,14 +2182,21 @@ impl MmBs {
         };
         let cfg = self.config.config();
         let own = Mni { mcc: cfg.net.mcc, mnc: cfg.net.mnc };
+        let same = self.config.state_read().multi_network.same_network(own);
         let mut out = Vec::with_capacity(giu.len());
         for mut g in giu {
             let detach = g.group_identity_detachment_uplink.is_some();
             match (g.gssi, g.address_extension, g.vgssi) {
-                (Some(_), None, None) => {}
+                // Named as this cell's group: that is how later downlinks name it too.
+                (Some(gssi), None, None) => self.visitors.set_shared(issi, gssi, false),
                 (Some(gssi), Some(ext), None) => {
                     let mni = Mni::from_address_extension(ext as u64);
                     if mni == own {
+                        self.visitors.set_shared(issi, gssi, false);
+                        g.address_extension = None;
+                    } else if mni == home && same == Some(mni) {
+                        self.visitors.set_shared(issi, gssi, !detach);
+                        forms.insert(gssi, GroupForm::Home { mni, gssi });
                         g.address_extension = None;
                     } else if mni == home {
                         let vgssi = if detach {
@@ -2028,9 +2220,12 @@ impl MmBs {
                     }
                 }
                 (None, None, Some(vgssi)) => {
-                    if self.visitors.home_group(vgssi).is_none() {
+                    if self.visitors.home_group_of(issi, vgssi).is_none() {
                         tracing::info!("MM: visitor {} names unknown (V)GSSI {} — skipped", issi, vgssi);
                         continue;
+                    }
+                    if detach {
+                        self.visitors.set_shared(issi, vgssi, false);
                     }
                     forms.insert(vgssi, GroupForm::Vgssi);
                     g.gssi = Some(vgssi);
@@ -2056,24 +2251,36 @@ impl MmBs {
         }
         for gid in gids.iter_mut() {
             let Some(local) = gid.gssi else { continue };
-            let Some((mni, gssi)) = self.visitors.home_group(local) else { continue };
-            match forms.get(&local) {
+            let (mni, gssi) = match forms.get(&local) {
                 Some(GroupForm::Vgssi) => {
                     gid.gssi = None;
                     gid.address_extension = None;
                     gid.vgssi = Some(local);
+                    continue;
                 }
-                Some(GroupForm::Home { .. }) if !accepted => {
-                    gid.gssi = Some(gssi);
-                    gid.address_extension = Some(mni.address_extension());
-                    gid.vgssi = None;
-                }
-                _ => {
-                    gid.gssi = Some(gssi);
-                    gid.address_extension = Some(mni.address_extension());
-                    gid.vgssi = Some(local);
-                }
+                // Named in this request: answered as the home group it was named as.
+                Some(GroupForm::Home { mni, gssi }) => (*mni, *gssi),
+                None => match self.visitors.home_group_of(issi, local) {
+                    Some(home) => home,
+                    None => continue,
+                },
+            };
+            if !accepted && forms.contains_key(&local) {
+                gid.gssi = Some(gssi);
+                gid.address_extension = Some(mni.address_extension());
+                gid.vgssi = None;
+            } else {
+                gid.gssi = Some(gssi);
+                gid.address_extension = Some(mni.address_extension());
+                gid.vgssi = Some(local);
             }
+        }
+    }
+
+    /// A refused group is not kept as one the visitor has on the cell's own GSSI.
+    fn forget_refused_shared(&mut self, issi: u32, refused: &[GroupIdentityDownlink]) {
+        for local in refused.iter().filter_map(|g| g.gssi) {
+            self.visitors.set_shared(issi, local, false);
         }
     }
 
@@ -2349,6 +2556,7 @@ impl MmBs {
         // "at least one attachment/detachment rejected" (table 16.44).
         let any_refused = !refused_gid.is_empty();
         self.address_groups_for(issi, &mut accepted_gid, &forms, true);
+        self.forget_refused_shared(issi, &refused_gid);
         self.address_groups_for(issi, &mut refused_gid, &forms, false);
         accepted_gid.extend(refused_gid);
 
@@ -2627,7 +2835,7 @@ impl MmBs {
             MmPduTypeUl::UAttachDetachGroupIdentity => self.rx_u_attach_detach_group_identity(queue, message),
             MmPduTypeUl::UAttachDetachGroupIdentityAcknowledgement => self.rx_u_attach_detach_group_identity_ack(queue, message),
             MmPduTypeUl::UTeiProvide => self.rx_u_tei_provide(queue, message),
-            MmPduTypeUl::UDisableStatus => unimplemented_log!("UDisableStatus"),
+            MmPduTypeUl::UDisableStatus => self.rx_u_disable_status(queue, message),
             MmPduTypeUl::MmPduFunctionNotSupported => unimplemented_log!("MmPduFunctionNotSupported"),
         };
     }
@@ -3361,7 +3569,7 @@ impl MmBs {
             if let Some(client) = self.client_mgr.remove_client(old) {
                 // A registration the presence check already dropped was deregistered then.
                 let registered = self.config.state_read().subscribers.is_registered(old);
-                self.config.state_write().subscribers.deregister(old);
+                self.deregister_subscriber(old);
                 if registered {
                     if !client.groups.is_empty() {
                         let groups: Vec<u32> = client.groups.iter().copied().collect();
@@ -3654,12 +3862,10 @@ impl MmBs {
         let generation = self.config.config_generation();
         if generation != self.la_generation {
             self.la_generation = generation;
-            let config = self.config.config();
-            self.radio_snapshots_enabled = config.telemetry.as_ref().is_some_and(|t| t.radio_state_snapshot);
             let identity = self.config.live_identity();
             if identity != self.cell_identity {
                 self.cell_identity = identity;
-                self.la_current = config.cell.location_area;
+                self.la_current = self.config.config().cell.location_area;
                 match identity {
                     // A new identity takes the LA along: everything registered is gone.
                     Some(identity) => self.reset_registrations(queue, Some(identity)),
@@ -3676,7 +3882,7 @@ impl MmBs {
                 }
                 return;
             }
-            let la = config.cell.location_area;
+            let la = self.config.config().cell.location_area;
             if la != self.la_current {
                 let issis = self.client_mgr.all_known_issis();
                 tracing::info!(
@@ -3818,7 +4024,7 @@ impl MmBs {
                 self.emit_subscriber_update(queue, issi, groups, BrewSubscriberAction::Deaffiliate);
             }
             self.emit_subscriber_update(queue, issi, Vec::new(), BrewSubscriberAction::Deregister);
-            self.config.state_write().subscribers.deregister(issi);
+            self.deregister_subscriber(issi);
             self.client_mgr.remove_client(issi);
         }
         self.la_change_pending.clear();
@@ -3826,6 +4032,7 @@ impl MmBs {
         self.auth_pending.clear();
         self.auth_passed.clear();
         self.registration_authenticated.clear();
+        self.r1_for_accept.clear();
         self.dck.clear();
         self.recovery_mark_dirty();
     }
@@ -3888,6 +4095,28 @@ impl MmBs {
                 self.client_mgr.reset_registration_timer_at(issi, now);
                 continue;
             }
+            // A radio already marked unavailable. Within its registered area a radio that was
+            // out of coverage for a moment returns without registering (TS 100 392-2 clause
+            // 18.3.4.7.1a), so it is still asked (the SwMI may command a registration at any
+            // time, clause 16.4.3) for `UNAVAILABLE_RETRY_WINDOW`. After that it is left alone:
+            // a radio that is switched off would be commanded every check for ever. It then
+            // comes back by registering on its own or, when it is heard on the uplink, through
+            // the coverage-return prompt (`maybe_reactive_recovery`), whose pending command is
+            // still handled below.
+            let registered = self.config.state_read().subscribers.is_registered(issi);
+            if registered {
+                self.presence_dropped_at.remove(&issi);
+            }
+            let retry = !registered
+                && self
+                    .presence_dropped_at
+                    .get(&issi)
+                    .is_some_and(|at| now.saturating_duration_since(*at) < UNAVAILABLE_RETRY_WINDOW);
+            if !registered && !retry && !self.client_mgr.is_pending_command(issi) {
+                self.presence_dropped_at.remove(&issi);
+                self.client_mgr.reset_registration_timer_at(issi, now);
+                continue;
+            }
             if self.client_mgr.is_pending_command(issi) {
                 let heard = if presence_secs != 0 {
                     self.client_mgr.heard_since_registration_command(issi)
@@ -3910,7 +4139,7 @@ impl MmBs {
                         self.emit_subscriber_update(queue, issi, groups, BrewSubscriberAction::Deaffiliate);
                     }
                     self.emit_subscriber_update(queue, issi, Vec::new(), BrewSubscriberAction::Deregister);
-                    self.config.state_write().subscribers.deregister(issi);
+                    self.deregister_subscriber(issi);
                     if let Some(sink) = &self.telemetry {
                         sink.send(crate::net_telemetry::TelemetryEvent::MsTimeoutDrop { issi });
                     }
@@ -3918,6 +4147,8 @@ impl MmBs {
                         "MM: ISSI {} did not answer the registration presence check; marking unavailable",
                         issi
                     );
+                    self.presence_dropped_at.retain(|known, _| self.client_mgr.client_is_known(*known));
+                    self.presence_dropped_at.insert(issi, now);
                 }
                 self.client_mgr.reset_registration_timer_at(issi, now);
                 self.recovery_mark_dirty();
@@ -3946,6 +4177,10 @@ impl MmBs {
                     });
                 }
                 if let Some(receipt) = self.send_registration_check(queue, issi, presence_secs != 0) {
+                    if retry {
+                        // No answer is the normal case here, not worth a warning.
+                        receipt.expect_loss();
+                    }
                     self.client_mgr.queue_registration_command(issi, now);
                     self.registration_probe_receipts.insert(issi, receipt);
                 } else {
@@ -3965,9 +4200,11 @@ impl TetraEntityTrait for MmBs {
     fn set_config(&mut self, config: SharedConfig) {
         // Re-apply the [security] registry bounds so a config swap can't leave the caps behind.
         let sec = config.config();
-        self.radio_snapshots_enabled = sec.telemetry.as_ref().is_some_and(|t| t.radio_state_snapshot);
         self.client_mgr
             .set_limits(sec.security.max_registered_clients, sec.security.registration_rate_limit_per_min);
+        self.radio_snapshots_enabled = sec.telemetry.as_ref().is_some_and(|t| t.radio_state_snapshot);
+        self.radio_snapshot_config_generation = config.config_generation();
+        self.radio_snapshot_dirty = true;
         self.config = config;
     }
 
@@ -4029,7 +4266,7 @@ impl TetraEntityTrait for MmBs {
         // unsolicited traffic to a sleeping MS's wake window without reading stale data. Rebuilt
         // wholesale (like CMCE's active_call_ts) â€” empty when no MS is in energy economy.
         self.publish_monitoring_windows();
-        self.publish_radio_state_snapshot(Instant::now(), false);
+        self.publish_radio_state_snapshot(Instant::now());
     }
 
     fn rx_prim(&mut self, queue: &mut MessageQueue, message: SapMsg) {
@@ -4089,7 +4326,7 @@ impl TetraEntityTrait for MmBs {
                         }
                         self.emit_subscriber_update(queue, issi, Vec::new(), BrewSubscriberAction::Deregister);
                         self.client_mgr.remove_client_quiet(issi);
-                        self.config.state_write().subscribers.deregister(issi);
+                        self.deregister_subscriber(issi);
                         self.clear_registration_transients(issi);
                         // A visitor that registered elsewhere migrated away: its (V)ASSI is
                         // invalid now (TS 100 392-2 clause 16.4.7.1).
@@ -4131,10 +4368,11 @@ impl TetraEntityTrait for MmBs {
                             }
                             self.emit_subscriber_update(queue, issi, Vec::new(), BrewSubscriberAction::Deregister);
                             self.client_mgr.remove_client(issi);
-                            self.config.state_write().subscribers.deregister(issi);
+                            self.deregister_subscriber(issi);
                             self.recovery_mark_dirty();
                         }
                     }
+                    SapMsgInner::MmMsDisable { issi, disable } => self.do_ms_disable(queue, issi, disable),
                     SapMsgInner::MmDgnaRequest {
                         issi,
                         gssi,
@@ -4258,13 +4496,29 @@ impl MmBs {
     /// authentication, and only with proof of the key: encrypted under it within one T354, or in
     /// clear within the few seconds of `AUTH_PASS_GRACE` (a clear update proves nothing, but it can
     /// only re-register the same ISSI here).
-    fn recently_authenticated(&self, issi: u32, held: &SapMsg) -> bool {
+    ///
+    /// A demand location update (the answer to the station's own D-LOCATION UPDATE COMMAND, e.g.
+    /// a presence check) that arrives encrypted from a registered radio is not challenged again
+    /// until the periodic registration interval (T351) has passed since its last authentication:
+    /// it proves the key it already holds, and every challenge in a class 3 cell replaces the DCK
+    /// ("authentication should be carried out using a previously established encryption key where
+    /// possible", EN 300 392-7 clause 4.4.2.0). With presence checks every 30 s the radio was
+    /// re-keyed every 30 s, and each re-key is a moment where a lost LLC ACK splits the keys.
+    fn recently_authenticated(&self, issi: u32, location_update_type: LocationUpdateType, held: &SapMsg) -> bool {
         let Some(at) = self.registration_authenticated.get(&issi) else { return false };
         if !self.dck.contains_key(&issi) || !self.config.state_read().subscribers.is_registered(issi) {
             return false;
         }
         let encrypted = matches!(&held.msg, SapMsgInner::LmmMleUnitdataInd(p) if p.encrypted);
-        at.elapsed() < if encrypted { REAUTH_HOLDOFF_ENCRYPTED } else { AUTH_PASS_GRACE }
+        let holdoff = if !encrypted {
+            AUTH_PASS_GRACE
+        } else if location_update_type == LocationUpdateType::DemandLocationUpdating {
+            let t351 = Duration::from_secs(self.config.config().cell.periodic_registration_secs as u64);
+            REAUTH_HOLDOFF_ENCRYPTED.max(t351)
+        } else {
+            REAUTH_HOLDOFF_ENCRYPTED
+        };
+        at.elapsed() < holdoff
     }
 
     /// Decide whether a registering radio must authenticate first. Returns true when the
@@ -4294,7 +4548,7 @@ impl MmBs {
             self.auth_passed.remove(&issi);
             return false;
         }
-        if self.recently_authenticated(issi, &held) {
+        if self.recently_authenticated(issi, location_update_type, &held) {
             tracing::info!("MM: ISSI {} authenticated moments ago — accepting its follow-up location update without a new challenge", issi);
             return false;
         }
@@ -4324,7 +4578,7 @@ impl MmBs {
         self.auth_result_pending.remove(&issi);
         self.auth_ack_pending.remove(&issi);
         if let Some(rand2) = embedded_rand2 {
-            self.rx_u_authentication_demand(queue, issi, handle, UAuthenticationDemand { rand2, proprietary: None });
+            self.answer_authentication_demand(queue, issi, handle, UAuthenticationDemand { rand2, proprietary: None }, true);
             if let Some(pending) = self.auth_pending.get_mut(&issi) { pending.held = Some(held); }
             return true;
         }
@@ -4399,8 +4653,10 @@ impl MmBs {
         };
         let result = DAuthenticationResult { r1, res2, proprietary: None };
         let result_receipt = (self.is_class3() && r1 && res2.is_none() && pending.held.is_none()).then(TxReporter::new);
-        // Combined registration carries final R1 in D-LOCATION UPDATE ACCEPT.
-        if !self.is_class3() || !r1 || res2.is_some() || pending.held.is_none() {
+        // Combined registration carries final R1 in D-LOCATION UPDATE ACCEPT (clause A.7.1), in
+        // every security class; a separate RESULT is only needed for a failure, for RES2 (made
+        // mutual by the MS) or outside a registration.
+        if !r1 || res2.is_some() || pending.held.is_none() {
             self.send_auth_pdu_reported(queue, issi, handle, "DAuthenticationResult", result_receipt.clone(), |b| result.to_bitbuf(b));
         }
         if r1 {
@@ -4428,13 +4684,22 @@ impl MmBs {
     /// The radio challenges us (clause 4.1.3): answer with RES2 and, if configured, challenge
     /// back so the exchange becomes mutual.
     fn rx_u_authentication_demand(&mut self, queue: &mut MessageQueue, issi: u32, handle: u32, pdu: UAuthenticationDemand) {
+        self.answer_authentication_demand(queue, issi, handle, pdu, false);
+    }
+
+    /// `in_registration`: the challenge came as RAND2 in the Authentication uplink of a location
+    /// update the station holds. The registration needs the radio authenticated, so the exchange
+    /// is always made mutual there (EN 300 392-7 Figure 4.27: D-AUTHENTICATION RESPONSE with RAND1
+    /// and RS, U-AUTHENTICATION RESULT with RES1, R1 in the accept). One-way, the held
+    /// registration had nothing to wait for and was never answered.
+    fn answer_authentication_demand(&mut self, queue: &mut MessageQueue, issi: u32, handle: u32, pdu: UAuthenticationDemand, in_registration: bool) {
         // Do not overlap a standalone rekey with an unfinished registration.
         self.process_pending_ciphering();
         if self.is_class3() && self.pending_ciphering.contains_key(&issi) {
             tracing::debug!("MM: ISSI {} authentication deferred until registration ACK", issi);
             return;
         }
-        let mutual = self.config.config().security.mutual_authentication || self.is_class3();
+        let mutual = self.config.config().security.mutual_authentication || self.is_class3() || in_registration;
         if self.auth_pending.contains_key(&issi) || self.auth_result_pending.contains_key(&issi) || self.auth_ack_pending.contains_key(&issi) {
             tracing::debug!("MM: authentication already in progress for ISSI {}; keeping current exchange", issi);
             return;
@@ -4505,8 +4770,9 @@ impl MmBs {
         let dck1 = pending.challenge.verify(&res1);
         let r1 = dck1.is_some();
         let result = DAuthenticationResult { r1, res2: None, proprietary: None };
-        if r1 && self.is_class3() && pending.held.is_some() {
-            // Embedded RAND2: the accept carries R1 and gates DCK activation on its ACK.
+        if r1 && pending.held.is_some() {
+            // Embedded RAND2 (Figure 4.27): the accept carries R1 in every class; in class 3 it
+            // also gates DCK activation on its ACK.
             self.complete_authentication(queue, issi, derive_dck(dck1.as_ref(), pending.dck2.as_ref()), pending.held);
         } else {
             let receipt = TxReporter::new();
@@ -4576,8 +4842,17 @@ impl MmBs {
         }).collect();
         for issi in ready {
             let (p, receipt) = self.auth_ack_pending.remove(&issi).unwrap();
-            if (receipt.is_acknowledged() || (p.uplink_ack && receipt.get_state() == tetra_core::tx_receipt::TxState::Transmitted))
+            // Every entry here carries R1 = success. Its DCK is valid after the last repeat of the
+            // RESULT even when the radio's LLC ACK is lost (EN 300 392-7 clause 4.5.5.1).
+            let repeats_spent = !p.uplink_ack && receipt.get_state() == TxState::Lost;
+            if (receipt.is_acknowledged() || repeats_spent || (p.uplink_ack && receipt.get_state() == TxState::Transmitted))
                 && p.started.elapsed() < T354 {
+                if repeats_spent {
+                    tracing::warn!(
+                        "MM: ISSI {} sent no LLC ACK for D-AUTHENTICATION RESULT (R1); switching to the new DCK after its last repeat (EN 300 392-7 clause 4.5.5.1)",
+                        issi
+                    );
+                }
                 self.complete_confirmed_authentication(queue, issi, p.dck, p.held);
             } else {
                 self.sc3_phase(issi, "timeout");
@@ -4621,6 +4896,7 @@ impl MmBs {
             // One internal replay only; standalone authentication must not give
             // a subsequent, independent location update a five-second bypass.
             self.auth_passed.insert(issi, Instant::now());
+            self.r1_for_accept.insert(issi, Instant::now());
             self.registration_authenticated.insert(issi, Instant::now());
             self.rx_u_location_update_demand_replay(queue, held);
         } else if self.is_class3() {
@@ -4776,7 +5052,7 @@ impl MmBs {
                             }
                             self.emit_subscriber_update(queue, issi, Vec::new(), BrewSubscriberAction::Deregister);
                         }
-                        self.config.state_write().subscribers.deregister(issi);
+                        self.deregister_subscriber(issi);
                         self.recovery_mark_dirty();
                     }
                 },
@@ -5141,6 +5417,106 @@ mod presence_tests {
     }
 
     #[test]
+    fn sim_switched_off_radio_is_asked_for_ten_minutes_after_the_drop_and_then_left_alone() {
+        let (mut mm, _events) = station();
+        radio(&mut mm, 100);
+        mm.config.state_write().subscribers.affiliate(100, 268);
+        let start = Instant::now();
+        mm.client_mgr.reset_registration_timer_at(100, start);
+        mm.registration_check_last_tick = Some(start);
+        let mut probes = Vec::new();
+        let mut brew = Vec::new();
+        let mut answered_at = None;
+        let mut quiet = Vec::new();
+        for sec in 1..=1000u64 {
+            let now = start + Duration::from_secs(sec);
+            let ts = TdmaTime { t: 1, f: ((sec % 18) + 1) as u8, m: ((sec / 18) % 60 + 1) as u8, h: 0 };
+            let mut queue = MessageQueue::new();
+            mm.drive_registration_checks(&mut queue, ts, now, true);
+            for r in mm.registration_probe_receipts.values() {
+                if !r.has_been_transmitted() {
+                    r.mark_transmitted();
+                    quiet.push((sec, r.loss_is_expected()));
+                }
+            }
+            while let Some(m) = queue.pop_front() {
+                match m.msg {
+                    SapMsgInner::LmmMleUnitdataReq(_) => probes.push(sec),
+                    SapMsgInner::MmSubscriberUpdate(u) => brew.push((sec, u.action, u.groups)),
+                    _ => {}
+                }
+            }
+            // The radio is switched off and stays silent; at 900 s it is switched on again and
+            // registers by itself.
+            if sec == 900 {
+                let pdu = ULocationUpdateDemand {
+                    location_update_type: LocationUpdateType::ItsiAttach,
+                    request_to_append_la: false,
+                    cipher_control: false,
+                    ciphering_parameters: None,
+                    class_of_ms: None,
+                    energy_saving_mode: None,
+                    la_information: None,
+                    ssi: Some(100),
+                    address_extension: None,
+                    group_identity_location_demand: None,
+                    group_report_response: None,
+                    authentication_uplink: None,
+                    extended_capabilities: None,
+                    proprietary: None,
+                };
+                let mut sdu = BitBuffer::new_autoexpand(512);
+                pdu.to_bitbuf(&mut sdu).unwrap();
+                sdu.seek(0);
+                let msg = SapMsg {
+                    sap: Sap::LmmSap,
+                    src: TetraEntity::Mle,
+                    dest: TetraEntity::Mm,
+                    msg: SapMsgInner::LmmMleUnitdataInd(tetra_saps::lmm::LmmMleUnitdataInd {
+                        rx_ack: None,
+                        encrypted: false,
+                        sdu,
+                        handle: 0,
+                        received_address: TetraAddress::issi(100),
+                    }),
+                };
+                let mut q = MessageQueue::new();
+                mm.rx_u_location_update_demand(&mut q, msg);
+                while let Some(m) = q.pop_front() {
+                    if let SapMsgInner::MmSubscriberUpdate(u) = m.msg {
+                        brew.push((sec, u.action, u.groups));
+                    }
+                }
+                // The handler stamps the registration with the real clock; move it onto the
+                // simulated one.
+                mm.client_mgr.reset_registration_timer_at(100, now);
+                answered_at = Some(sec);
+            }
+        }
+        eprintln!("probes at {:?}", probes);
+        eprintln!("brew: {:?}", brew);
+        eprintln!("answered at {:?}", answered_at);
+        let dropped = brew.iter().find(|(_, a, _)| *a == BrewSubscriberAction::Deregister).map(|(s, _, _)| *s);
+        assert!(dropped.is_some(), "a missed check deregisters the radio at Brew");
+        let dropped = dropped.unwrap();
+        // For ten minutes after the drop the radio is still asked, without a warning for the
+        // missing answer; the check that led to the drop does warn.
+        let retries: Vec<u64> = probes.iter().copied().filter(|p| *p > dropped && *p < 900).collect();
+        assert!(retries.len() >= 5, "a dropped radio is still asked for a while, got {:?}", retries);
+        assert!(
+            retries.iter().all(|p| *p <= dropped + 600 + 1),
+            "no checks later than ten minutes after the drop at {}, got {:?}",
+            dropped,
+            retries
+        );
+        assert!(quiet.iter().all(|(sec, q)| *q == (*sec > dropped && *sec < 900)), "only the retries are quiet: {:?}", quiet);
+        let back = answered_at.expect("the radio registered again");
+        assert!(brew.iter().any(|(s, a, _)| *s == back && *a == BrewSubscriberAction::Register));
+        // Once it is back it is checked again as usual.
+        assert!(probes.iter().any(|p| *p > back), "a radio back on the cell is checked again");
+    }
+
+    #[test]
     fn sim_missed_presence_check_drops_the_radio_at_brew_until_it_answers_again() {
         let (mut mm, _events) = station();
         radio(&mut mm, 100);
@@ -5463,7 +5839,7 @@ mod presence_tests {
                 _ => None,
             })
         };
-        mm.publish_radio_state_snapshot(now, true);
+        mm.publish_radio_state_snapshot(now);
         assert!(next_snapshot().is_none());
 
         let mut reporting = original.clone();
@@ -5471,14 +5847,14 @@ mod presence_tests {
         reporting.telemetry = Some(tetra_config::bluestation::sec_telemetry::apply_telemetry_patch(telemetry).unwrap());
         mm.config.replace_config(reporting).unwrap();
         mm.follow_location_area(&mut queue, ts);
-        mm.publish_radio_state_snapshot(now, false);
+        mm.publish_radio_state_snapshot(now);
         let radios = next_snapshot().expect("live reload enables radio state snapshots");
         assert_eq!(radios.len(), 1);
         assert_eq!(radios[0].issi, 100);
 
         mm.config.replace_config(original).unwrap();
         mm.follow_location_area(&mut queue, ts);
-        mm.publish_radio_state_snapshot(now + Duration::from_secs(5), false);
+        mm.publish_radio_state_snapshot(now + Duration::from_secs(5));
         assert!(next_snapshot().is_none());
         assert!(queue.pop_front().is_none(), "telemetry changes do not affect registration");
     }
@@ -5983,6 +6359,31 @@ mod presence_tests {
     }
 
     #[test]
+    fn stun_marks_the_radio_and_sends_d_disable_only_to_one_that_is_here() {
+        let (mut mm, _) = station();
+        let pdus = |queue: &mut MessageQueue| {
+            let mut n = 0;
+            while let Some(m) = queue.pop_front() {
+                if matches!(m.msg, SapMsgInner::LmmMleUnitdataReq(_)) {
+                    n += 1;
+                }
+            }
+            n
+        };
+        let mut queue = MessageQueue::new();
+        mm.do_ms_disable(&mut queue, 900, true);
+        assert!(mm.config.state_read().disabled_issis.contains(&900));
+        assert_eq!(pdus(&mut queue), 0);
+
+        dropped_radio(&mut mm, 100);
+        mm.do_ms_disable(&mut queue, 100, true);
+        assert_eq!(pdus(&mut queue), 1);
+        mm.do_ms_disable(&mut queue, 100, false);
+        assert_eq!(pdus(&mut queue), 1);
+        assert!(!mm.config.state_read().disabled_issis.contains(&100));
+    }
+
+    #[test]
     fn plain_return_of_a_dropped_radio_is_not_asked_for_its_groups() {
         let (mut mm, _) = station();
         dropped_radio(&mut mm, 100);
@@ -6106,6 +6507,7 @@ mod presence_tests {
 #[cfg(test)]
 #[path = "sc3_tests.rs"]
 mod sc3_tests;
+
 #[cfg(test)]
 #[path = "radio_state_snapshot_tests.rs"]
 mod radio_state_snapshot_tests;

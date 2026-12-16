@@ -155,16 +155,24 @@ fn link_transport(link: &str, section: Option<(&str, u16, bool, Option<(String, 
 fn telemetry_transport(c: &StackConfig) -> Option<(WebSocketTransport, TelemetryOptions)> {
     let t = c.telemetry.as_ref()?;
     let credentials = t.credentials.as_ref().map(|(user, password)| (user.clone(), password.val.clone()));
+    let interval = if t.report_link_latency {
+        Duration::from_secs(2)
+    } else {
+        TELEMETRY_HEARTBEAT_INTERVAL
+    };
     let transport = link_transport(
         "telemetry",
         Some((t.host.as_str(), t.port, t.use_tls, credentials, t.ca_cert.as_deref())),
         TELEMETRY_PROTOCOL_VERSION,
-        (TELEMETRY_HEARTBEAT_INTERVAL, TELEMETRY_HEARTBEAT_TIMEOUT),
+        (interval, TELEMETRY_HEARTBEAT_TIMEOUT),
     )?;
-    Some((transport, TelemetryOptions {
+    let options = TelemetryOptions {
         report_link_latency: t.report_link_latency,
         automatic_hamtetra: t.automatic_hamtetra,
-    }))
+        radio_state_snapshot: t.radio_state_snapshot,
+        report_system_resources: t.report_system_resources,
+    };
+    Some((transport, options))
 }
 
 fn control_transport(c: &StackConfig) -> Option<WebSocketTransport> {
@@ -202,8 +210,7 @@ fn start_telemetry_worker(cfg: SharedConfig, telemetry_source: TelemetrySource) 
     thread::spawn(move || {
         let (transport, options) = first.unwrap_or_else(|| (idle_transport(), TelemetryOptions::default()));
         let mut worker = TelemetryWorker::new(telemetry_source, transport)
-            .with_link_latency(options.report_link_latency)
-            .for_hamtetra_monitoring(options.automatic_hamtetra)
+            .with_options(options)
             .with_live(live, enabled);
         worker.run();
     })
@@ -945,6 +952,10 @@ fn main() {
     };
 
     let _log_guards = debug::setup_logging_default(cfg.config().debug_log.clone());
+
+    if fallback_info.is_none() {
+        tetra_entities::rssi_reference::initialize(cfg.clone());
+    }
 
     // Apply explicit systemd service name from config, if provided.
     // Used by SDS command control (restart/shutdown) and dashboard OTA.

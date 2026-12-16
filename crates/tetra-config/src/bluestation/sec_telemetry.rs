@@ -171,30 +171,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn system_resources_requires_its_own_explicit_opt_in() {
-        let config =
-            apply_telemetry_patch(toml::from_str("host='telemetry.example.net'\nport=443\nreport_system_resources=true\n").unwrap())
-                .unwrap();
-        assert!(config.report_system_resources);
-        assert!(!config.radio_state_snapshot && !config.report_link_latency);
-    }
-
-    #[test]
-    fn link_latency_requires_a_separate_explicit_opt_in() {
-        let config =
-            apply_telemetry_patch(toml::from_str("host='telemetry.example.net'\nport=443\nreport_link_latency=true\n").unwrap()).unwrap();
-        assert!(config.report_link_latency);
-        assert!(!config.radio_state_snapshot);
-    }
-
-    #[test]
-    fn radio_state_snapshot_requires_explicit_opt_in() {
-        let base = "host = 'telemetry.example.net'\nport = 443\nuse_tls = true\n";
-        let default = apply_telemetry_patch(toml::from_str(base).unwrap()).unwrap();
-        assert!(!default.radio_state_snapshot);
-        assert!(!default.report_link_latency);
-        assert!(!default.report_system_resources);
-        let enabled = apply_telemetry_patch(toml::from_str(&format!("{base}radio_state_snapshot = true\n")).unwrap()).unwrap();
-        assert!(enabled.radio_state_snapshot);
+    fn new_events_require_independent_opt_in() {
+        let base = "host = 'telemetry.example.net'\nport = 443\n";
+        for (setting, expected) in [
+            ("", (false, false, false)),
+            ("radio_state_snapshot = true", (true, false, false)),
+            ("report_link_latency = true", (false, true, false)),
+            ("report_system_resources = true", (false, false, true)),
+        ] {
+            let cfg = apply_telemetry_patch(toml::from_str(&format!("{base}{setting}")).unwrap()).unwrap();
+            assert!(!cfg.automatic_hamtetra);
+            assert_eq!((cfg.radio_state_snapshot, cfg.report_link_latency, cfg.report_system_resources), expected);
+        }
     }
 }

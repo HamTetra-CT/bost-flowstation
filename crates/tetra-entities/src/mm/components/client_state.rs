@@ -61,16 +61,15 @@ pub struct MmClientProperties {
     /// did not answer an unsolicited D-LOCATION-UPDATE-COMMAND (e.g. an energy-economy radio
     /// asleep when the COMMAND was sent) — which made present stations vanish from the dashboard.
     pub last_uplink_time: std::time::Instant,
-    /// Accepted RF registration for telemetry contact age, independent of T351 bookkeeping.
-    pub last_accepted_registration_at: Option<std::time::Instant>,
+    /// Last accepted registration observed over RF, independent of local registration timer resets.
+    pub last_registration_uplink_time: Option<std::time::Instant>,
     /// Timestamp (system time) when this MS last registered or re-registered.
     /// Used to enforce periodic registration expiry (T351).
     pub last_registration_time: std::time::Instant,
     pub class_of_ms: Option<ClassOfMs>,
     /// Air interface encryption agreed at the last registration; `None` = clear (class 1).
     pub ciphering: Option<CipheringParameters>,
-    /// An accepted registration supplied the ciphering decision; a default None is not proof
-    /// of CLEAR for provisional/recovery client records.
+    /// A ciphering decision has been committed after the registration acknowledgement.
     pub ciphering_known: bool,
     /// Layer-2 handle from the last successful location update.
     /// Required for sending downlink MM PDUs (D-LOCATION-UPDATE-COMMAND etc.)
@@ -101,7 +100,7 @@ impl MmClientProperties {
             monitoring_multiframe: None,
             last_rssi: None,
             last_uplink_time: std::time::Instant::now(),
-            last_accepted_registration_at: None,
+            last_registration_uplink_time: None,
             pending_command_sent: false,
             command_sent_at: None,
             grace_expires_at: None,
@@ -323,11 +322,10 @@ impl MmClientMgr {
         }
     }
 
-    /// A decoded, accepted registration proves RF contact even if it had no RSSI sample.
-    /// Kept separate from registration timers, which can also reset for local recovery.
-    pub fn note_accepted_registration(&mut self, issi: u32, observed_at: std::time::Instant) {
+    /// Record RF contact for telemetry without changing registration or inactivity timers.
+    pub fn record_registration_uplink(&mut self, issi: u32, at: std::time::Instant) {
         if let Some(client) = self.clients.get_mut(&issi) {
-            client.last_accepted_registration_at = Some(observed_at);
+            client.last_registration_uplink_time = Some(at);
         }
     }
 
