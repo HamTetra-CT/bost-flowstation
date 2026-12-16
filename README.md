@@ -29,6 +29,14 @@ O canal OTA HamTetra acompanha a branch [`beta` do Aitor](https://github.com/Ait
 
 Em **Actions → Sincronizar com o Bost do Aitor → Run workflow**, a opção **Publicar no canal OTA após os testes** permite promover o candidato manualmente. Por defeito a execução manual só valida.
 
+#### Resolver um conflito de sincronização
+
+1. Cria um ramo a partir de `bost-stable`, integra o `beta` do Aitor com `git merge --no-ff` e resolve os conflitos. No fim da mensagem do commit de fusão, inclui uma linha `Aitor-Upstream: <SHA completo do beta>` separada do texto por uma linha em branco.
+2. Envia o ramo de trabalho para o repositório HamTetra e revê a fusão. Em `main`, guarda apenas o SHA completo do commit de fusão em `tools/sync-resolutions/<SHA completo de bost-stable>`. Mantém o ramo disponível até à promoção.
+3. Executa `bash tools/test-sync-aitor.sh` para testar o processo localmente. A alteração em `main` lança a validação em Linux ARM64. A publicação continua dependente dos testes e do agendamento ou da opção manual.
+
+A sincronização verifica os dois pais da fusão e a referência do Aitor. Se o `beta` entretanto avançar, integra as alterações seguintes sobre a resolução e testa o resultado. Um novo conflito interrompe a publicação. Quando `bost-stable` avança, a resolução anterior deixa de se aplicar.
+
 ## What is Bost FlowStation?
 
 **Bost FlowStation** is a fork of [FlowStation](https://github.com/razvanzeces/flowstation) focused on **easy Raspberry Pi installs** and **day-to-day operation from the web dashboard** — without living in SSH and `config.toml`.
