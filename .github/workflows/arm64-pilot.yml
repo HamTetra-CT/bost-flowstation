@@ -1,0 +1,74 @@
+name: Validar sincronização Bost em ARM64
+
+on:
+  push:
+    branches:
+      - codex/testar-sync-aitor-20261216
+
+permissions:
+  contents: read
+
+jobs:
+  validar:
+    if: >-
+      github.event_name == 'push' && !github.event.deleted &&
+      github.repository == 'HamTetra-CT/bost-flowstation' &&
+      github.ref == 'refs/heads/codex/testar-sync-aitor-20261216'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    env:
+      CANDIDATE: "25b612c8c8803dc4fc3d8e5d9fd92ac0a47370d9"
+      CANDIDATE_TREE: "916f62da48c94d61a63ec6c350234386097619fb"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_BUILD_JOBS: "2"
+      RUSTUP_TOOLCHAIN: "1.96.0"
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 3
+          persist-credentials: false
+
+      - name: Confirmar o candidato antes de instalar dependências
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$CANDIDATE"
+          test "$(git rev-parse "$CANDIDATE^{tree}")" = "$CANDIDATE_TREE"
+          bash tools/test-sync-aitor.sh
+          bash tools/sync-aitor.sh "$RUNNER_TEMP/bost-sync" "$(git rev-parse "$CANDIDATE^1")" "$(git rev-parse "$CANDIDATE^2")" "$CANDIDATE"
+          git switch --detach "$CANDIDATE"
+          test -z "$(git status --porcelain)"
+          git show -s --format='Commit %H%nTree %T'
+
+      - name: Instalar dependências de compilação em Linux ARM64
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -s)" = Linux
+          test "$(uname -m)" = aarch64
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsoapysdr-dev pkg-config
+          rustup toolchain install 1.96.0 --profile minimal --component clippy
+          cargo fetch --locked
+
+      - name: Compilar e testar o commit isolado
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -s)" = Linux
+          test "$(uname -m)" = aarch64
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$CANDIDATE_TREE"
+          test -z "$(git status --porcelain)"
+          rustc -vV | grep -Fx 'host: aarch64-unknown-linux-gnu'
+          rustc --version | grep -F 'rustc 1.96.0 '
+          pkg-config --modversion SoapySDR
+          cargo build --workspace --locked --offline
+          cargo test --workspace --locked --offline --no-fail-fast
+          cargo clippy --workspace --locked --offline --all-targets -- -D warnings
+          test -z "$(git status --porcelain)"
+          sha256sum target/debug/bluestation-bs
