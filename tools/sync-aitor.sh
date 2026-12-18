@@ -45,35 +45,66 @@ git -C "$repo" merge-base --is-ancestor "$previous" "$stable" \
 git -C "$repo" merge-base --is-ancestor "$previous" "$upstream" \
     || die "O histórico do ramo beta do Aitor foi reescrito. É preciso rever a fusão."
 
-if git -C "$repo" merge-base --is-ancestor "$upstream" "$stable"; then
-    if [[ $# == 4 && $stable != "$4" ]]; then
-        die "O canal HamTetra já inclui esta versão do Aitor num commit diferente do candidato."
+expected_candidate=${4-}
+if [[ $# == 4 && ! $expected_candidate =~ ^[0-9a-f]{40}$ ]]; then
+    die "Identificador do candidato inválido."
+fi
+
+emit_plan() {
+    local candidate=$1 update=true
+    if [[ -n $expected_candidate && $candidate != "$expected_candidate" ]]; then
+        die "A fusão reproduzida difere do candidato validado."
     fi
-    printf 'update=false\nstable=%s\nupstream=%s\ncandidate=%s\n' "$stable" "$upstream" "$stable"
-    printf 'O canal HamTetra já inclui %s.\n' "$upstream" >&2
+    if [[ $candidate == "$stable" ]]; then
+        update=false
+        printf 'O canal HamTetra já inclui %s.\n' "$upstream" >&2
+    fi
+    printf 'update=%s\nstable=%s\nupstream=%s\ncandidate=%s\n' "$update" "$stable" "$upstream" "$candidate"
+}
+
+if git -C "$repo" merge-base --is-ancestor "$upstream" "$stable"; then
+    emit_plan "$stable"
     exit 0
 fi
 
-if ! tree=$(git -C "$repo" merge-tree --write-tree "$stable" "$upstream"); then
+# Uma resolução revista em main só é válida sobre o estado exato do canal.
+# Nunca confiar no último commit de um ramo de trabalho.
+base=$stable
+resolution="$(dirname "$0")/sync-resolutions/$stable"
+if [[ -f $resolution ]]; then
+    base=$(<"$resolution")
+    [[ $base =~ ^[0-9a-f]{40}$ ]] || die "Identificador da resolução inválido."
+    git -C "$repo" fetch --quiet --no-tags hamtetra "$base"
+    resolved_upstream=$(git -C "$repo" show -s --format='%(trailers:key=Aitor-Upstream,valueonly)' "$base")
+    [[ $resolved_upstream =~ ^[0-9a-f]{40}$ && $(git -C "$repo" show -s --format=%P "$base") == "$stable $resolved_upstream" ]] \
+        || die "Os pais da resolução não correspondem ao canal e à referência do Aitor."
+    git -C "$repo" merge-base --is-ancestor "$previous" "$resolved_upstream" \
+        && git -C "$repo" merge-base --is-ancestor "$resolved_upstream" "$upstream" \
+        || die "A resolução não pertence ao histórico atual do Aitor."
+    printf 'Resolução revista %s para Aitor beta %s.\n' "$base" "$resolved_upstream" >&2
+    if [[ $resolved_upstream == "$upstream" ]]; then
+        emit_plan "$base"
+        exit 0
+    fi
+fi
+
+if ! tree=$(git -C "$repo" merge-tree --write-tree "$base" "$upstream"); then
     printf '%s\n' "$tree" >&2
     die "A fusão com o ramo beta do Aitor precisa de resolução manual. O canal OTA continua na versão anterior."
 fi
 
 # A data depende dos dois commits. A fusão é reproduzida antes dos testes
 # e antes da publicação com o mesmo conteúdo, autoria, pais e mensagem.
-stable_time=$(git -C "$repo" show -s --format=%ct "$stable")
+base_time=$(git -C "$repo" show -s --format=%ct "$base")
 upstream_time=$(git -C "$repo" show -s --format=%ct "$upstream")
-stamp="@$(($stable_time > $upstream_time ? $stable_time + 1 : $upstream_time + 1)) +0000"
+stamp="@$(($base_time > $upstream_time ? $base_time + 1 : $upstream_time + 1)) +0000"
 candidate=$(
     GIT_AUTHOR_NAME='HamTetra Sync' GIT_AUTHOR_EMAIL='actions@users.noreply.github.com' \
     GIT_COMMITTER_NAME='HamTetra Sync' GIT_COMMITTER_EMAIL='actions@users.noreply.github.com' \
     GIT_AUTHOR_DATE="$stamp" GIT_COMMITTER_DATE="$stamp" \
-        git -C "$repo" -c commit.gpgsign=false commit-tree "$tree" -p "$stable" -p "$upstream" \
+        git -C "$repo" -c commit.gpgsign=false commit-tree "$tree" -p "$base" -p "$upstream" \
         -m "Sincronizar o Bost FlowStation com Aitor beta ${upstream:0:8}" \
         -m "Aitor-Upstream: $upstream"
 )
 
-if [[ $# == 4 && $candidate != "$4" ]]; then
-    die "A fusão reproduzida difere do candidato validado."
-fi
-printf 'update=true\nstable=%s\nupstream=%s\ncandidate=%s\n' "$stable" "$upstream" "$candidate"
+emit_plan "$candidate"
