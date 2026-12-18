@@ -487,6 +487,11 @@ impl BsChannelScheduler {
         self.downlink_mode.allow_common_control_aach()
     }
 
+    /// The common-control AACH marks TS1 as MCCH only in primary mode.
+    pub fn mcch_timeslot(&self) -> Option<u8> {
+        self.allow_common_control_aach().then_some(1)
+    }
+
     /// True if the timeslot can serve as a packet data channel right now: never TS1 (the MCCH),
     /// never on a carrier without an MCCH, and never a slot that carries a circuit.
     pub fn pdch_available(&self, ts: u8) -> bool {
@@ -563,12 +568,6 @@ impl BsChannelScheduler {
             }
             m.frames_left > 0
         });
-    }
-
-    /// Explicit control-slot role used by both AACH generation and telemetry. A secondary
-    /// carrier may use TS1 for traffic and must not be reported as carrying an MCCH.
-    pub fn mcch_timeslot(&self) -> Option<u8> {
-        self.allow_common_control_aach().then_some(1)
     }
 
     /// Enter/leave hangtime for an assigned traffic timeslot.

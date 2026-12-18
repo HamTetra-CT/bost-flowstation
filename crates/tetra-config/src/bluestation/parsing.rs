@@ -27,7 +27,7 @@ use super::sec_recovery::{CfgRecoveryDto, apply_recovery_patch};
 use super::sec_security::{CfgSecurityDto, apply_security_patch};
 use super::sec_snom_notify::{CfgSnomNotifyDto, apply_snom_notify_patch};
 use super::sec_telegram::{CfgTelegramDto, apply_telegram_patch};
-use super::sec_telemetry::{CfgTelemetry, TelemetrySection, TelemetrySwitch, apply_telemetry_patch};
+use super::sec_telemetry::{CfgTelemetry, TelemetrySection, apply_telemetry_patch};
 use super::sec_tpg2200_action::{CfgTpg2200ActionDto, apply_tpg2200_action_patch};
 use super::sec_wx::{CfgWxServiceDto, apply_wx_service_patch};
 use super::{PhyIoDto, phy_dto_to_cfg};
@@ -313,18 +313,25 @@ pub fn from_toml_str(toml_str: &str) -> Result<StackConfig, Box<dyn std::error::
         cfg.dashboard = Some(apply_dashboard_patch(dashboard)?);
     }
 
-    cfg.telemetry = match root.telemetry {
-        None | Some(TelemetrySection::Switch(TelemetrySwitch { enabled: true })) => {
-            CfgTelemetry::automatic_for_hamtetra(&cfg)
+    // Both sections are checked even when switched off (`enabled = false`), so a saved but
+    // unused setting cannot hide an error until it is switched on.
+    if let Some(telemetry) = root.telemetry {
+        let (enabled, automatic, manual) = match telemetry {
+            TelemetrySection::Switch(s) => (s.enabled.unwrap_or(true), s.automatic.unwrap_or(s.enabled == Some(true)), None),
+            TelemetrySection::Manual(t) => (t.enabled, t.automatic, Some(apply_telemetry_patch(t)?)),
+        };
+        // An unavailable Brew profile must never fall back to a saved manual receiver.
+        if enabled {
+            cfg.telemetry = if automatic {
+                CfgTelemetry::automatic_for_hamtetra(&cfg)
+            } else {
+                Some(manual.ok_or("telemetry: manual mode requires a host and port")?)
+            };
         }
-        Some(TelemetrySection::Switch(TelemetrySwitch { enabled: false })) => None,
-        Some(TelemetrySection::Manual(telemetry)) => {
-            // Validate saved settings even while the manual connection is disabled.
-            let enabled = telemetry.enabled;
-            let endpoint = apply_telemetry_patch(telemetry)?;
-            enabled.then_some(endpoint)
-        }
-    };
+    } else {
+        // Preserve the HamTetra OTA default for an eligible Brew profile without a section.
+        cfg.telemetry = CfgTelemetry::automatic_for_hamtetra(&cfg);
+    }
 
     if let Some(command) = root.command {
         let enabled = command.enabled;
@@ -930,13 +937,15 @@ main_carrier_number = 1586
 host = "core.hamtetra.pt"
 port = 9000
 tls = true
-username = 268081201
+username = 100000101
 password = "brew-test-secret"
 "#;
 
     #[test]
-    fn hamtetra_brew_supplies_default_telemetry_without_a_section() {
-        let cfg = from_toml_str(&(minimal_toml("") + HAMTETRA_BREW)).unwrap();
+    fn hamtetra_default_and_explicit_automatic_use_the_same_brew_profile() {
+        let base = minimal_toml("") + HAMTETRA_BREW;
+        assert!(from_toml_str(&base).unwrap().telemetry.unwrap().automatic_hamtetra);
+        let cfg = from_toml_str(&(base + "\n[telemetry]\nautomatic = true\n")).unwrap();
         let telemetry = cfg.telemetry.unwrap();
         assert!(telemetry.automatic_hamtetra);
         assert_eq!((telemetry.host.as_str(), telemetry.port, telemetry.use_tls), ("core.hamtetra.pt", 443, true));
@@ -944,7 +953,7 @@ password = "brew-test-secret"
         assert!(telemetry.site_location.is_none() && telemetry.site_name.is_none());
         assert!(!format!("{telemetry:?}").contains("brew-test-secret"));
         let (user, password) = telemetry.credentials.unwrap();
-        assert_eq!(user, "268081201");
+        assert_eq!(user, "100000101");
         assert_eq!(password.as_ref(), "brew-test-secret");
     }
 
@@ -953,7 +962,12 @@ password = "brew-test-secret"
         let base = minimal_toml("") + HAMTETRA_BREW + "\n[telemetry]\n";
         let off = from_toml_str(&(base.clone() + "enabled = false\n")).unwrap();
         assert!(off.telemetry.is_none());
-        let on = from_toml_str(&(base.clone() + "enabled = true\n")).unwrap();
+        assert!(from_toml_str(&(base.clone() + "enabled = true\n")).unwrap().telemetry.unwrap().automatic_hamtetra);
+        assert!(from_toml_str(&base).is_err());
+        assert!(from_toml_str(&(base.clone() + "automatic = false\n")).is_err());
+        let off = from_toml_str(&(base.clone() + "enabled = false\nautomatic = true\n")).unwrap();
+        assert!(off.telemetry.is_none());
+        let on = from_toml_str(&(base.clone() + "enabled = true\nautomatic = true\n")).unwrap();
         assert!(on.telemetry.unwrap().automatic_hamtetra);
         let custom = from_toml_str(&(base + "host = 'other.example'\nport = 443\nuse_tls = true\n")).unwrap();
         let telemetry = custom.telemetry.unwrap();
@@ -968,10 +982,10 @@ password = "brew-test-secret"
             ("core.hamtetra.pt", "tetrapack.example"),
             ("core.hamtetra.pt", "core.hamtetra.pt.other.example"),
             ("tls = true", "tls = false"),
-            ("username = 268081201", "username = 0"),
+            ("username = 100000101", "username = 0"),
             ("brew-test-secret", ""),
         ] {
-            let config = minimal_toml("") + &HAMTETRA_BREW.replace(from, to);
+            let config = minimal_toml("") + &HAMTETRA_BREW.replace(from, to) + "\n[telemetry]\nautomatic = true\n";
             assert!(from_toml_str(&config).unwrap().telemetry.is_none(), "{from} -> {to}");
         }
     }
@@ -982,7 +996,7 @@ password = "brew-test-secret"
             + &minimal_toml("")
             + "[networks.home]\n"
             + &HAMTETRA_BREW.replace("[brew]", "[networks.home.brew]")
-            + "\n[networks.club]\nmcc = 901\nmnc = 8999\n";
+            + "\n[networks.club]\nmcc = 901\nmnc = 8999\n[telemetry]\nautomatic = true\n";
         assert!(from_toml_str(&config).unwrap().telemetry.unwrap().automatic_hamtetra);
         let mixed = config + "\n[[cells]]\nid = 1\nnetwork = 'club'\n[cells.cell_info]\nmain_carrier = 1585\n";
         assert!(from_toml_str(&mixed).unwrap().telemetry.is_none());

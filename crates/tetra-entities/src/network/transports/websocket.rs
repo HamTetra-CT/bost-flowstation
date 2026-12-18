@@ -15,7 +15,7 @@ use base64::Engine as _;
 use tetra_config::bluestation::SecretField;
 use tungstenite::{Connector, Message, WebSocket, stream::MaybeTlsStream};
 
-use super::{NetworkAddress, NetworkError, NetworkMessage, NetworkPong, NetworkTransport};
+use super::{NetworkAddress, NetworkError, NetworkMessage, NetworkTransport};
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -358,13 +358,12 @@ pub struct WebSocketTransport {
     last_ping_at: Instant,
     last_ping_sent_at: Option<Instant>,
     last_ping_id: Option<u64>,
+    heartbeat_rtt: Option<Duration>,
     ping_seq: u64,
     /// Brew protocol version reported by server in last HTTP connect response (0 = v0/unknown)
     server_brew_version: u8,
     /// Brew extensions offered by the server in the last WebSocket upgrade response
     server_brew_extensions: Vec<String>,
-    observe_pongs: bool,
-    observed_pongs: Vec<NetworkPong>,
 }
 
 impl WebSocketTransport {
@@ -377,11 +376,10 @@ impl WebSocketTransport {
             last_ping_at: now,
             last_ping_sent_at: None,
             last_ping_id: None,
+            heartbeat_rtt: None,
             ping_seq: 0,
             server_brew_version: 0,
             server_brew_extensions: Vec::new(),
-            observe_pongs: false,
-            observed_pongs: Vec::new(),
         }
     }
 
@@ -512,9 +510,8 @@ impl WebSocketTransport {
 
 impl NetworkTransport for WebSocketTransport {
     fn connect(&mut self) -> Result<(), NetworkError> {
-        // Drop any existing connection and its pending control-frame observations.
+        // Drop any existing connection
         self.ws = None;
-        self.observed_pongs.clear();
 
         let scheme = if self.config.use_tls { "wss" } else { "ws" };
         tracing::debug!(
@@ -653,6 +650,7 @@ impl NetworkTransport for WebSocketTransport {
         self.ping_seq = 0;
         self.last_ping_id = None;
         self.last_ping_sent_at = None;
+        self.heartbeat_rtt = None;
 
         Ok(())
     }
@@ -735,19 +733,14 @@ impl NetworkTransport for WebSocketTransport {
                 Ok(Message::Pong(payload)) => {
                     let rx_at = Instant::now();
                     self.last_activity_at = rx_at;
-                    if self.observe_pongs && self.observed_pongs.len() < MAX_FRAMES_PER_RECEIVE {
-                        self.observed_pongs.push(NetworkPong {
-                            payload: payload.to_vec(),
-                            received_at: rx_at,
-                        });
-                    }
                     if payload.len() == 8 {
                         let mut buf = [0u8; 8];
                         buf.copy_from_slice(&payload[..8]);
                         let pong_id = u64::from_be_bytes(buf);
                         if Some(pong_id) == self.last_ping_id {
-                            if let Some(sent_at) = self.last_ping_sent_at {
+                            if let Some(sent_at) = self.last_ping_sent_at.take() {
                                 let rtt = rx_at.duration_since(sent_at);
+                                self.heartbeat_rtt = Some(rtt);
                                 tracing::trace!("WebSocketTransport: ping rtt_ms={:.1}", rtt.as_secs_f64() * 1000.0);
                             }
                         }
@@ -814,30 +807,15 @@ impl NetworkTransport for WebSocketTransport {
             let _ = ws.close(None);
         }
         self.ws = None;
-        self.observed_pongs.clear();
     }
 
     fn is_connected(&self) -> bool {
         self.ws.is_some()
     }
 
-    fn observe_pongs(&mut self, enabled: bool) -> bool {
-        self.observe_pongs = enabled;
-        self.observed_pongs.clear();
-        true
-    }
-
-    fn send_ping(&mut self, payload: &[u8]) -> Result<(), NetworkError> {
-        if payload.len() > 125 {
-            return Err(NetworkError::SendFailed("WebSocket Ping payload exceeds 125 bytes".into()));
-        }
-        let ws = self.ws.as_mut().ok_or_else(|| NetworkError::SendFailed("not connected".into()))?;
-        ws.send(Message::Ping(payload.to_vec()))
-            .map_err(|e| NetworkError::SendFailed(format!("WebSocket Ping failed: {e}")))
-    }
-
-    fn take_pongs(&mut self) -> Vec<NetworkPong> {
-        std::mem::take(&mut self.observed_pongs)
+    fn take_heartbeat_rtt(&mut self) -> Option<Duration> {
+        let rtt = self.heartbeat_rtt.take();
+        if self.is_connected() { rtt } else { None }
     }
 
     fn server_brew_version(&self) -> u8 {

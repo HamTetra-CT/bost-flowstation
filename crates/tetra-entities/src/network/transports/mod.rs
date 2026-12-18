@@ -77,20 +77,9 @@ pub trait NetworkTransport: Send {
         true
     }
 
-    /// Opt-in observation of WebSocket Pong control frames. Other transports do not support it.
-    /// Disabled by default; Brew and other workers retain their existing heartbeat behaviour.
-    fn observe_pongs(&mut self, _enabled: bool) -> bool {
-        false
-    }
-
-    /// Send a WebSocket Ping control frame, separate from application payloads.
-    fn send_ping(&mut self, _payload: &[u8]) -> Result<(), NetworkError> {
-        Err(NetworkError::InvalidService("WebSocket Ping unsupported".into()))
-    }
-
-    /// Drain observed Pongs on this connection. Implementations must bound their buffer.
-    fn take_pongs(&mut self) -> Vec<NetworkPong> {
-        Vec::new()
+    /// Take the latest round trip measured by this transport's heartbeat, if supported.
+    fn take_heartbeat_rtt(&mut self) -> Option<std::time::Duration> {
+        None
     }
 
     /// Return the Brew protocol version advertised by the server in the last connect response.
@@ -137,13 +126,6 @@ pub struct NetworkMessage {
     pub source: NetworkAddress,
     pub payload: Vec<u8>,
     pub timestamp: Instant,
-}
-
-/// A received WebSocket Pong, timestamped locally when the frame was read.
-#[derive(Debug, Clone)]
-pub struct NetworkPong {
-    pub payload: Vec<u8>,
-    pub received_at: Instant,
 }
 
 /// Network-related errors

@@ -1,27 +1,47 @@
 # Native telemetry integration
 
-Bost FlowStation can send station state and events to an external monitoring
-service through its existing native telemetry connection. This includes cell
-frequencies, registered radios, group calls and individual calls. No Brew protocol
-extension is needed to consume these events. Current-radio resynchronisation can
-be enabled separately for a receiver that supports the new snapshot variants.
+## Choosing a mode
 
-## HamTetra-CT default
+Open **Infrastructure → Telemetry**. Changes take effect when you save.
 
-A base station with a TLS Brew profile for `core.hamtetra.pt` and all active cells
-on that network reports station metrics to the HamTetra-CT receiver over WSS on
-port 443. It uses the station's existing Brew login and password. The automatic
-feed excludes SDS, position, audio and private call identities. Event options
-for an explicitly configured receiver remain configurable as described below.
+- **Off** stops the telemetry connection and keeps saved manual settings.
+  Set `enabled = false` to keep it off across profile changes.
+- **Automatic** uses the station's active HamTetra Brew profile. The panel
+  shows the destination before you save. The station connects to
+  `wss://core.hamtetra.pt:443/` using the system trust store and its full
+  Brew login. The password stays in the Brew profile. The telemetry form
+  never receives a copy of it.
+- **Manual** uses a separate receiver and its own credentials. Existing
+  configurations with a host and port keep their previous behaviour.
 
-An explicit `[telemetry]` destination overrides the default. Set
-`[telemetry]` with `enabled = false` to disable reporting. The station also
-suspends automatic reporting when it boots from a recovery configuration.
+On the HamTetra-CT OTA channel an eligible station defaults to Automatic
+when the section is absent or contains only `enabled = true`. The upstream
+beta requires an explicit selection. Both accept the following setting.
 
-## Configure a receiver manually
+```toml
+[telemetry]
+automatic = true
+```
 
-Add the following section to the station configuration, using the hostname, port
-and credentials assigned by the telemetry service operator:
+The station must run in BS mode with Brew TLS enabled, a valid station ID
+and password, the exact HamTetra Core host and all cells on the same
+network. Changing to an incompatible profile suspends the link until the
+profile is eligible again. A recovery boot also suppresses automatic
+telemetry. Saved manual settings, including a custom CA, cannot override
+the automatic destination or affect its TLS verification.
+
+Automatic enables the three reports below and sends station and RF health,
+cell and radio status (including radio IDs), group membership and group
+activity. It excludes voice, SDS, position reports, individual call events,
+driver details and unrecognised sensor labels. The HamTetra channel also
+reports the active SDR model per cell without device arguments or serial
+numbers. Switching back to Manual uses the saved manual fields.
+
+## Manual receiver
+
+The existing `[telemetry]` link sends JSON events in WebSocket binary messages
+using `bluestation-telemetry-v2`. Enable each extension only if the receiver
+supports it. These options work independently and default to `false`.
 
 ```toml
 [telemetry]
@@ -126,8 +146,7 @@ password = "YOUR_TELEMETRY_PASSWORD"
 radio_state_snapshot = true
 ```
 
-The default is **false**, preserving the event set sent to older receivers. The
-new variants leave all existing event payloads unchanged:
+Manual receivers opt in to these events. A snapshot looks like this.
 
 ```json
 {"RadioStateSnapshot":{"cell":0,"generation":2,"radios":[{"issi":1234567,"energy_saving_mode":1,"rssi_dbfs":-33.5,"last_uplink_age_ms":1500,"authenticated":null,"registration_encrypted":false}]}}
@@ -250,8 +269,8 @@ top-level events. In additional cells the same payload is nested under
   actual RX and TX stage-gain readbacks in dB. Unknown temperature is null.
 - `TxQuality` reports PAPR, EVM, I/Q offsets and imbalance, carrier leakage and
   occupied bandwidth. These are measurements of station-generated baseband,
-  before the RF amplifier. `evm_carrier` identifies the measured carrier when
-  available.
+  before the RF amplifier. `evm_peak_pct` gives the peak vector error per symbol.
+  `evm_carrier` identifies the measured carrier when available.
 - `HealthSnapshot` reports the station monitor's overall level, individual
   health domains and uptime. It depends on the station's `[health]`
   configuration.
@@ -264,7 +283,7 @@ to the dashboard. External monitoring receives the scalar RF diagnostics.
 
 A receiver supporting `SysResourceSnapshot` can enable
 `report_system_resources = true` in the existing `[telemetry]` section. The flag
-also enables the SDR inventory below and defaults to false. It adds no fields to the existing
+also enables the SDR inventory below. It adds no fields to the existing
 `SysHealth` event, preserving its JSON and bitcode representation.
 
 A dedicated kernel-reader thread samples the station host about every two
@@ -356,36 +375,25 @@ A receiver that implements `TelemetryLinkLatency` can opt in with:
 report_link_latency = true
 ```
 
-The flag defaults to `false` for compatibility with receivers that reject unknown
-event variants. It is independent of radio-state and equipment-identity export.
-The station's telemetry worker initiates an RFC 6455 Ping every two seconds on
-its existing authenticated WebSocket, with a random 16-byte nonce and at most one
-probe pending. Only a Pong with the same nonce on that connection completes the
-sample. Elapsed time comes from the station's monotonic clock:
+With latency reporting enabled, the existing WebSocket heartbeat sends a Ping
+every two seconds. A matching Pong on the same connection provides a round-trip
+sample measured with the station's monotonic clock.
 
 ```json
 {"TelemetryLinkLatency":{"rtt_ms":47,"source":"station_websocket_ping_pong"}}
 ```
 
-This measures the telemetry WebSocket round trip as observed by the station,
-including transport and worker scheduling; it is not an ICMP ping, RF latency or
-one-way delay. Milliseconds are whole numbers; a sub-millisecond result is zero.
-The worker polls at up to 20 ms while awaiting a Pong; receiver and OS scheduling
-can also contribute to the observed RTT. A three-second probe timeout reports
-`rtt_ms: null`, which must clear any previously displayed RTT. Unmatched,
-duplicate and late Pongs cannot refresh a sample. Disconnect/reconnect discards
-pending probes and control-frame observations; an old measurement is never
-queued onto a new connection. Samples are sent directly by the worker, with no
-RF query, extra listener, configurable probe target or new dependency.
-
-Receivers should mark samples stale after ten seconds without a fresh report and
-clear them when the authenticated WebSocket ends. The existing ten-second
-transport heartbeat and thirty-second disconnect timeout remain unchanged;
-a failed latency sample alone does not disconnect the station or its radios.
+The measurement includes transport and worker scheduling. While connected
+with this option enabled, the worker polls every 20 ms. Milliseconds are whole
+numbers, so a sub-millisecond result is zero. After three seconds without a
+fresh sample the station reports `rtt_ms: null` once. Clear the last reading on
+that report or when the connection ends. This value describes the WebSocket
+path and is independent of RF latency.
 
 ## Reconnects and freshness
 
-The WebSocket transport uses a 10-second heartbeat and a 30-second timeout. Failed connection attempts wait at least 15 seconds before retrying, even while local telemetry events continue arriving. Call
+The default heartbeat interval is 10 seconds. With either interval the
+connection timeout is 30 seconds. Failed connection attempts wait at least 15 seconds before retrying, even while local telemetry events continue arriving. Call
 and registration events are sent as they are generated; the 10-second cell
 snapshot interval is not the PTT update interval. The event queue is bounded and
 events can be dropped, so the stream is not a durable audit log.

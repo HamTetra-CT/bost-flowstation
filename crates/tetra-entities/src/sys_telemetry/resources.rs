@@ -7,23 +7,24 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::net_telemetry::{TelemetryEvent, TelemetrySink};
 use tetra_config::bluestation::SharedConfig;
+
+use crate::net_telemetry::{TelemetryEvent, TelemetrySink};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 const REQUEST_POLL: Duration = Duration::from_millis(200);
 const MAX_PROC_BYTES: usize = 512 * 1024;
 const MAX_MODEL_BYTES: usize = 256;
 
-/// Um único amostrador para a estação, ativo enquanto report_system_resources estiver ligado.
+/// One lightweight station-wide sampler, idle until reports are enabled.
 /// It is independent of potentially slow sysfs/firmware commands in SysHealth.
-pub fn spawn_sys_resources(sink: TelemetrySink, config: SharedConfig) {
+pub fn spawn_sys_resources(sink: TelemetrySink, cfg: SharedConfig) {
     thread::spawn(move || {
         let mut sampler = ResourceSampler::default();
         let mut last_generation = None;
         let mut last_sample: Option<Instant> = None;
         loop {
-            if !config.config().telemetry.as_ref().is_some_and(|t| t.report_system_resources) {
+            if !cfg.config().telemetry.as_ref().is_some_and(|t| t.report_system_resources) {
                 if last_sample.take().is_some() {
                     sampler = ResourceSampler::default();
                     last_generation = None;

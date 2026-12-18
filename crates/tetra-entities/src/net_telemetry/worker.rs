@@ -23,59 +23,21 @@ use crate::{
 /// How long to block waiting for a telemetry event before running a
 /// maintenance cycle (heartbeat, reconnect check, etc.).
 const POLL_TIMEOUT: Duration = Duration::from_millis(500);
+/// Shorter polls ensure read scheduling does not dominate a measured WebSocket RTT.
+const RTT_POLL_TIMEOUT: Duration = Duration::from_millis(20);
 
 /// How long to wait between reconnection attempts when the transport is down.
 const RECONNECT_DELAY: Duration = Duration::from_secs(15);
-const LINK_LATENCY_INTERVAL: Duration = Duration::from_secs(2);
 const LINK_LATENCY_TIMEOUT: Duration = Duration::from_secs(3);
-const LINK_LATENCY_POLL: Duration = Duration::from_millis(20);
 const LINK_LATENCY_SOURCE: &str = "station_websocket_ping_pong";
 
-#[derive(Default)]
-struct LinkLatencyProbe {
-    last_probe_at: Option<Instant>,
-    pending: Option<([u8; 16], Instant)>,
-}
-
-impl LinkLatencyProbe {
-    fn observe(&mut self, payload: &[u8], received_at: Instant) -> Option<Option<u32>> {
-        let (nonce, sent_at) = self.pending.as_ref()?;
-        if payload != nonce {
-            return None;
-        }
-        let elapsed = received_at.checked_duration_since(*sent_at)?;
-        self.pending = None;
-        if elapsed >= LINK_LATENCY_TIMEOUT {
-            Some(None)
-        } else {
-            Some(Some(elapsed.as_millis() as u32))
-        }
-    }
-
-    fn expire(&mut self, now: Instant) -> bool {
-        let expired = self
-            .pending
-            .as_ref()
-            .is_some_and(|(_, sent_at)| now.saturating_duration_since(*sent_at) >= LINK_LATENCY_TIMEOUT);
-        if expired {
-            self.pending = None;
-        }
-        expired
-    }
-
-    fn due(&self, now: Instant) -> bool {
-        self.pending.is_none()
-            && self
-                .last_probe_at
-                .is_none_or(|last| now.saturating_duration_since(last) >= LINK_LATENCY_INTERVAL)
-    }
-}
-
-/// Política aplicada juntamente com o transporte da mesma revisão da configuração.
+/// Settings applied together with the transport from the same configuration revision.
 #[derive(Clone, Copy, Default)]
 pub struct TelemetryOptions {
     pub report_link_latency: bool,
     pub automatic_hamtetra: bool,
+    pub radio_state_snapshot: bool,
+    pub report_system_resources: bool,
 }
 
 pub struct TelemetryWorker<T: NetworkTransport> {
@@ -83,9 +45,10 @@ pub struct TelemetryWorker<T: NetworkTransport> {
     transport: T,
     connected: bool,
     last_connect_attempt: Option<Instant>,
-    radio_snapshot_generation: u64,
-    link_latency: Option<LinkLatencyProbe>,
-    hamtetra_monitoring: bool,
+    options: TelemetryOptions,
+    snapshot_generation: u64,
+    /// Once the link stops returning Pongs, report unknown once and wait for recovery.
+    latency_observed_at: Option<Instant>,
     /// Follows the `[telemetry]` section at run time (see [`LiveLink`]).
     live: Option<LiveLink<(T, TelemetryOptions)>>,
     /// False while no `[telemetry]` section is configured: events are dropped, nothing connects.
@@ -99,9 +62,9 @@ impl<T: NetworkTransport> TelemetryWorker<T> {
             transport,
             connected: false,
             last_connect_attempt: None,
-            radio_snapshot_generation: 0,
-            link_latency: None,
-            hamtetra_monitoring: false,
+            options: TelemetryOptions::default(),
+            snapshot_generation: 0,
+            latency_observed_at: None,
             live: None,
             enabled: true,
         }
@@ -115,54 +78,53 @@ impl<T: NetworkTransport> TelemetryWorker<T> {
         self
     }
 
+    pub fn with_options(mut self, options: TelemetryOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    /// Reject state queued before reconnect and reports disabled for this receiver.
+    fn forwards_snapshot(&self, event: &TelemetryEvent) -> bool {
+        let (generation, enabled) = match event {
+            TelemetryEvent::RadioStateSnapshot { generation, .. } | TelemetryEvent::CellControlSnapshot { generation, .. } => {
+                (*generation, self.options.radio_state_snapshot)
+            }
+            TelemetryEvent::SysResourceSnapshot { generation, .. } | TelemetryEvent::SdrInventorySnapshot { generation, .. } => {
+                (*generation, self.options.report_system_resources)
+            }
+            _ => return true,
+        };
+        enabled && generation == self.snapshot_generation
+    }
+
     fn apply_live(&mut self) -> bool {
         let Some(change) = self.live.as_mut().and_then(LiveLink::poll) else {
             return false;
         };
         self.transport.disconnect();
-        // Eventos já na fila foram gerados para a ligação anterior. Limitar a
-        // limpeza à capacidade da fila para que uma origem ativa não bloqueie a troca.
+        // Drain events queued for the previous profile. Bound the work even with active producers.
         for _ in 0..TELEMETRY_QUEUE_CAP {
             if self.source.try_recv().is_none() {
                 break;
             }
         }
         self.connected = false;
+        self.latency_observed_at = None;
         self.last_connect_attempt = None;
         match change {
             Some((transport, options)) => {
                 tracing::info!("Telemetry: configuration changed, reconnecting");
                 self.transport = transport;
-                self.hamtetra_monitoring = options.automatic_hamtetra;
-                self.set_link_latency(options.report_link_latency);
+                self.options = options;
                 self.enabled = true;
             }
             None => {
                 tracing::info!("Telemetry: removed from the configuration, link closed");
                 self.enabled = false;
-                self.hamtetra_monitoring = false;
-                self.link_latency = None;
+                self.options = TelemetryOptions::default();
             }
         }
         true
-    }
-
-    /// Enable only for a receiver that accepts TelemetryLinkLatency. Unsupported transports
-    /// keep the feature disabled; this does not change their heartbeat or RF behaviour.
-    pub fn with_link_latency(mut self, enabled: bool) -> Self {
-        self.set_link_latency(enabled);
-        self
-    }
-
-    fn set_link_latency(&mut self, enabled: bool) {
-        let supported = self.transport.observe_pongs(enabled);
-        self.link_latency = (enabled && supported).then(LinkLatencyProbe::default);
-    }
-
-    /// Limita a configuração automática aos dados usados pelo painel do HamTetra.
-    pub fn for_hamtetra_monitoring(mut self, enabled: bool) -> Self {
-        self.hamtetra_monitoring = enabled;
-        self
     }
 
     pub fn run(&mut self) {
@@ -175,8 +137,8 @@ impl<T: NetworkTransport> TelemetryWorker<T> {
         loop {
             // Block for up to POLL_TIMEOUT waiting for an event.
             // On timeout we still run maintenance (heartbeat / reconnect).
-            let poll_timeout = if self.link_latency.as_ref().is_some_and(|p| p.pending.is_some()) {
-                LINK_LATENCY_POLL
+            let poll_timeout = if self.connected && self.options.report_link_latency {
+                RTT_POLL_TIMEOUT
             } else {
                 POLL_TIMEOUT
             };
@@ -221,7 +183,11 @@ impl<T: NetworkTransport> TelemetryWorker<T> {
     }
 
     fn forward_queued_event(&mut self, mut event: TelemetryEvent) {
-        if !self.enabled || is_local_only(&event) || (self.hamtetra_monitoring && !prepare_hamtetra_event(&mut event)) {
+        if !self.enabled
+            || is_local_only(&event)
+            || matches!(event, TelemetryEvent::TelemetryLinkLatency { .. })
+            || (self.options.automatic_hamtetra && !prepare_hamtetra_event(&mut event))
+        {
             return;
         }
         tracing::debug!("telemetry event received: {:?}", event);
@@ -235,20 +201,8 @@ impl<T: NetworkTransport> TelemetryWorker<T> {
                 return;
             }
             self.try_connect();
-            if !self.connected {
-                return;
-            }
         }
-
-        // Queued state from before reconnect must not become fresh on the new connection.
-        // Accept state only from producers that read the current request generation.
-        if matches!(event,
-            TelemetryEvent::RadioStateSnapshot { generation, .. }
-            | TelemetryEvent::CellControlSnapshot { generation, .. }
-            | TelemetryEvent::SysResourceSnapshot { generation, .. }
-            | TelemetryEvent::SdrInventorySnapshot { generation, .. }
-            if *generation != self.radio_snapshot_generation
-        ) {
+        if !self.connected || !self.forwards_snapshot(event) {
             return;
         }
 
@@ -278,63 +232,31 @@ impl<T: NetworkTransport> TelemetryWorker<T> {
             );
         }
 
-        if self.transport.is_connected() {
-            self.drive_link_latency(Instant::now());
-        }
-
         // After receive_reliable, transport may have detected a timeout.
         // Note: we only log here; the run() loop handles the state transition
         // and reconnection to avoid conflicting with its own detection logic.
         if !self.transport.is_connected() {
             tracing::warn!("Telemetry transport heartbeat timeout detected");
-        }
-    }
-
-    /// Measurements are emitted directly on the current connection, never via the MM queue.
-    fn drive_link_latency(&mut self, now: Instant) {
-        let Some(probe) = self.link_latency.as_mut() else {
             return;
-        };
-        let mut result = None;
-        for pong in self.transport.take_pongs() {
-            if let Some(measured) = probe.observe(&pong.payload, pong.received_at) {
-                result = Some(measured);
-            }
         }
-        if probe.expire(now) {
-            result = Some(None);
-        }
-        if let Some(rtt_ms) = result {
-            let event = TelemetryEvent::TelemetryLinkLatency {
-                rtt_ms,
-                source: LINK_LATENCY_SOURCE.into(),
-            };
-            if let Err(e) = self.transport.send_reliable(&TelemetryCodecJson.encode(&event)) {
-                tracing::warn!("Telemetry latency report failed: {e}");
-                self.transport.disconnect();
-                self.connected = false;
-                return;
+
+        if self.options.report_link_latency {
+            let now = Instant::now();
+            let rtt = self.transport.take_heartbeat_rtt().filter(|rtt| *rtt <= LINK_LATENCY_TIMEOUT);
+            let report_unknown = self
+                .latency_observed_at
+                .is_some_and(|observed| now.duration_since(observed) >= LINK_LATENCY_TIMEOUT);
+            if rtt.is_some() || report_unknown {
+                self.latency_observed_at = rtt.map(|_| now);
+                self.forward_event(&TelemetryEvent::TelemetryLinkLatency {
+                    rtt_ms: rtt.map(|rtt| rtt.as_millis() as u32),
+                    source: LINK_LATENCY_SOURCE.into(),
+                });
             }
-        }
-        if probe.due(now) {
-            let nonce: [u8; 16] = rand::random();
-            // Start immediately before the actual control-frame send, using a monotonic clock.
-            let sent_at = Instant::now();
-            if let Err(e) = self.transport.send_ping(&nonce) {
-                tracing::warn!("Telemetry latency Ping failed: {e}");
-                self.transport.disconnect();
-                self.connected = false;
-                return;
-            }
-            probe.last_probe_at = Some(sent_at);
-            probe.pending = Some((nonce, sent_at));
         }
     }
 
     fn try_connect(&mut self) {
-        if let Some(probe) = self.link_latency.as_mut() {
-            *probe = LinkLatencyProbe::default();
-        }
         self.last_connect_attempt = Some(Instant::now());
         match self.transport.connect() {
             Ok(()) => {
@@ -346,9 +268,10 @@ impl<T: NetworkTransport> TelemetryWorker<T> {
                 if let Err(e) = self.transport.send_reliable(&payload) {
                     tracing::warn!("Telemetry version announce failed: {}, will reconnect", e);
                     self.connected = false;
+                    self.transport.disconnect();
                 } else {
-                    self.radio_snapshot_generation = self.source.request_radio_snapshot();
-                    self.drive_link_latency(Instant::now());
+                    self.snapshot_generation = self.source.request_radio_snapshot();
+                    self.latency_observed_at = self.options.report_link_latency.then(Instant::now);
                 }
             }
             Err(e) => {
@@ -366,6 +289,7 @@ fn is_local_only(event: &TelemetryEvent) -> bool {
     matches!(
         event,
         TelemetryEvent::TxVisual { .. }
+            | TelemetryEvent::BrewServerNotice { .. }
             | TelemetryEvent::CellRf {
                 event: CellRfEvent::TxVisual { .. },
                 ..
@@ -373,12 +297,38 @@ fn is_local_only(event: &TelemetryEvent) -> bool {
     )
 }
 
-/// Os novos eventos ficam fora do envio automático até serem revistos.
+/// Allow only reviewed monitoring events on the automatic station link.
 fn prepare_hamtetra_event(event: &mut TelemetryEvent) -> bool {
     match event {
+        TelemetryEvent::SysHealth { sensors, .. } => {
+            use crate::net_telemetry::events::SysSensorKind::*;
+            // Hardware labels can be arbitrary strings. Only forward the sensor
+            // names and kinds consumed by the HamTetra station dashboard.
+            sensors.retain(|sensor| match sensor.kind {
+                Temperature => matches!(sensor.name.as_str(), "cpu_thermal temp1" | "rp1_adc temp1"),
+                Voltage | Current | Power => matches!(
+                    sensor.name.as_str(),
+                    "VDD_CORE"
+                        | "EXT5V"
+                        | "1V8_SYS"
+                        | "3V3_SYS"
+                        | "1V1_SYS"
+                        | "0V8_SW"
+                        | "0V8_AON"
+                        | "DDR_VDD2"
+                        | "DDR_VDDQ"
+                        | "3V7_WL_SW"
+                        | "3V3_DAC"
+                        | "3V3_ADC"
+                        | "HDMI"
+                        | "BATT"
+                ),
+            });
+            true
+        }
         TelemetryEvent::CellsSnapshot { cells, .. } => {
             for cell in cells {
-                // Os argumentos do SDR e os erros do driver podem conter endereços ou números de série.
+                // SDR arguments and driver messages may include addresses or serial numbers.
                 cell.device = None;
                 cell.rf_detail = None;
                 cell.network.clear();
@@ -401,11 +351,10 @@ fn prepare_hamtetra_event(event: &mut TelemetryEvent) -> bool {
             true
         }
         TelemetryEvent::TsVoiceActivity { speaker_issi, .. } => {
-            // A ocupação do canal é suficiente quando a atividade não distingue chamadas privadas e de grupo.
+            // This event does not distinguish group and individual calls.
             *speaker_issi = None;
             true
         }
-        TelemetryEvent::TelemetryLinkLatency { source, .. } => source.as_str() == LINK_LATENCY_SOURCE,
         TelemetryEvent::StationVersion { .. }
         | TelemetryEvent::MsRegistration { .. }
         | TelemetryEvent::MsDeregistration { .. }
@@ -420,7 +369,6 @@ fn prepare_hamtetra_event(event: &mut TelemetryEvent) -> bool {
         | TelemetryEvent::GroupCallStarted { .. }
         | TelemetryEvent::GroupCallEnded { .. }
         | TelemetryEvent::CallSpeakerChanged { is_group: true, .. }
-        | TelemetryEvent::SysHealth { .. }
         | TelemetryEvent::RadioStateSnapshot { .. }
         | TelemetryEvent::CellControlSnapshot { .. }
         | TelemetryEvent::SysResourceSnapshot { .. }
@@ -471,11 +419,25 @@ mod tests {
             lon: -9.1,
         });
 
+        events.push(TelemetryEvent::BrewServerNotice {
+            seq: 1,
+            started_ms: 100,
+            update: true,
+            phase: 1,
+            from: "before".into(),
+            to: "after".into(),
+        });
+
         for automatic in [false, true] {
             let (_, source) = telemetry_channel();
-            let mut worker = TelemetryWorker::new(source, MockTransport::new()).for_hamtetra_monitoring(automatic);
+            let mut worker = TelemetryWorker::new(source, MockTransport::new()).with_options(TelemetryOptions {
+                automatic_hamtetra: automatic,
+                report_link_latency: true,
+                radio_state_snapshot: true,
+                report_system_resources: true,
+            });
             worker.try_connect();
-            worker.radio_snapshot_generation = 7; // Geração usada pela amostra.
+            worker.snapshot_generation = 7; // Fixture generation.
             for event in events.iter().cloned() {
                 worker.forward_queued_event(event);
             }
@@ -493,6 +455,8 @@ mod tests {
             ] {
                 assert!(wire.iter().any(|event| event.get(name).is_some()), "{name}");
             }
+            assert!(!wire.iter().any(|event| event.get("BrewServerNotice").is_some()));
+            assert!(!wire.iter().any(|event| event.get("TelemetryLinkLatency").is_some()));
             for name in ["SdsLog", "SiteLocation", "IndividualCallStarted", "IndividualCallEnded"] {
                 assert_eq!(wire.iter().any(|event| event.get(name).is_some()), !automatic, "{name}");
             }
@@ -507,7 +471,40 @@ mod tests {
             assert_eq!(cell["main_carrier"], 1527);
             assert_eq!(cell["device"].is_null(), automatic);
             assert_eq!(cell["rf_detail"].is_null(), automatic);
+            let system = wire.iter().find_map(|event| event.get("SysHealth")).unwrap();
+            let sensors = system["sensors"].as_array().unwrap();
+            assert!(sensors.iter().any(|s| s["name"] == "cpu_thermal temp1"));
+            assert!(sensors.iter().any(|s| s["name"] == "rp1_adc temp1"));
+            assert_eq!(sensors.iter().any(|s| s["name"] == "SYNTHETIC-PRIVATE-SENSOR"), !automatic);
         }
+    }
+
+    #[test]
+    fn hamtetra_system_sensors_are_filtered_by_name_and_kind() {
+        use crate::net_telemetry::events::{SysSensor, SysSensorKind::*};
+        let sensor = |name: &str, kind| SysSensor {
+            name: name.into(),
+            kind,
+            value: 1.0,
+        };
+        let mut event = TelemetryEvent::SysHealth {
+            total_power_w: Some(3.0),
+            sensors: vec![
+                sensor("VDD_CORE", Voltage),
+                sensor("VDD_CORE", Current),
+                sensor("VDD_CORE", Power),
+                sensor("VDD_CORE", Temperature),
+                sensor("VDD_CORE private", Voltage),
+                sensor("cpu_thermal temp1", Power),
+            ],
+        };
+        assert!(prepare_hamtetra_event(&mut event));
+        let TelemetryEvent::SysHealth { total_power_w, sensors } = event else {
+            unreachable!()
+        };
+        assert_eq!(total_power_w, Some(3.0));
+        assert_eq!(sensors.iter().map(|s| s.kind).collect::<Vec<_>>(), [Voltage, Current, Power]);
+        assert!(sensors.iter().all(|s| s.name == "VDD_CORE"));
     }
 
     #[test]
@@ -535,6 +532,8 @@ mod tests {
                     TelemetryOptions {
                         report_link_latency: t.report_link_latency,
                         automatic_hamtetra: t.automatic_hamtetra,
+                        radio_state_snapshot: t.radio_state_snapshot,
+                        report_system_resources: t.report_system_resources,
                     },
                 ))
             }),
@@ -550,9 +549,9 @@ mod tests {
         assert_eq!(worker.transport.sent_payloads().len(), 2);
         sink.send(site());
 
-        shared.replace_config(config("")).unwrap();
+        shared.replace_config(config("[telemetry]\nautomatic=true\n")).unwrap();
         assert!(worker.apply_live());
-        assert!(worker.hamtetra_monitoring);
+        assert!(worker.options.automatic_hamtetra);
         assert_eq!(worker.transport.server_brew_extensions(), ["core.hamtetra.pt"]);
         assert!(
             worker.source.try_recv().is_none(),
@@ -575,7 +574,7 @@ mod tests {
 
         shared.replace_config(config(manual)).unwrap();
         assert!(worker.apply_live());
-        assert!(!worker.hamtetra_monitoring);
+        assert!(!worker.options.automatic_hamtetra);
         assert_eq!(worker.transport.server_brew_extensions(), ["manual.example"]);
         worker.forward_queued_event(site());
         assert_eq!(worker.transport.sent_payloads().len(), 2);
@@ -616,9 +615,44 @@ mod tests {
     }
 
     #[test]
-    fn radio_snapshot_queued_before_reconnect_is_not_forwarded_as_fresh() {
+    fn snapshot_opt_in_and_generation_gate_reports() {
         let (_, source) = telemetry_channel();
         let mut worker = TelemetryWorker::new(source, MockTransport::new());
+        worker.try_connect();
+        let control = TelemetryEvent::CellControlSnapshot {
+            cell: 0,
+            generation: 1,
+            mcch_slots: vec![],
+        };
+        let inventory = |generation| TelemetryEvent::SdrInventorySnapshot { generation, cells: vec![] };
+        let resources = |generation| TelemetryEvent::SysResourceSnapshot {
+            generation, cpu_logical_cores: None, cpu_busy_percent: None, memory_total_bytes: None,
+            memory_available_bytes: None, board_model: None, memory_installed_bytes: None,
+        };
+        assert!(!worker.forwards_snapshot(&control));
+        assert!(!worker.forwards_snapshot(&resources(1)));
+        worker.options.radio_state_snapshot = true;
+        assert!(worker.forwards_snapshot(&control));
+        assert!(!worker.forwards_snapshot(&resources(1)));
+        assert!(!worker.forwards_snapshot(&inventory(1)));
+        worker.options.report_system_resources = true;
+        assert!(worker.forwards_snapshot(&resources(1)));
+        assert!(worker.forwards_snapshot(&inventory(1)));
+        worker.try_connect();
+        assert!(!worker.forwards_snapshot(&control));
+        assert!(!worker.forwards_snapshot(&resources(1)));
+        assert!(worker.forwards_snapshot(&resources(2)));
+        assert!(!worker.forwards_snapshot(&inventory(1)));
+        assert!(worker.forwards_snapshot(&inventory(2)));
+    }
+
+    #[test]
+    fn radio_snapshot_queued_before_reconnect_is_not_forwarded_as_fresh() {
+        let (_, source) = telemetry_channel();
+        let mut worker = TelemetryWorker::new(source, MockTransport::new()).with_options(TelemetryOptions {
+            radio_state_snapshot: true,
+            ..Default::default()
+        });
         let snapshot = |generation| TelemetryEvent::RadioStateSnapshot {
             cell: 0,
             generation,
@@ -633,7 +667,7 @@ mod tests {
         worker.connected = false;
         worker.last_connect_attempt = Some(Instant::now() - RECONNECT_DELAY);
         worker.forward_event(&snapshot(1)); // Held old event itself triggers reconnect.
-        assert_eq!(worker.radio_snapshot_generation, 2);
+        assert_eq!(worker.snapshot_generation, 2);
         assert_eq!(worker.transport.sent_payloads().len(), 3); // New StationVersion, no old snapshot.
         worker.forward_event(&snapshot(2));
         assert_eq!(worker.transport.sent_payloads().len(), 4);
@@ -644,7 +678,10 @@ mod tests {
     #[test]
     fn control_snapshot_queued_before_reconnect_is_not_forwarded_as_fresh() {
         let (_, source) = telemetry_channel();
-        let mut worker = TelemetryWorker::new(source, MockTransport::new());
+        let mut worker = TelemetryWorker::new(source, MockTransport::new()).with_options(TelemetryOptions {
+            radio_state_snapshot: true,
+            ..Default::default()
+        });
         let snapshot = |generation| TelemetryEvent::CellControlSnapshot {
             cell: 1,
             generation,
@@ -659,7 +696,7 @@ mod tests {
         worker.connected = false;
         worker.last_connect_attempt = Some(Instant::now() - RECONNECT_DELAY);
         worker.forward_event(&snapshot(1));
-        assert_eq!(worker.radio_snapshot_generation, 2);
+        assert_eq!(worker.snapshot_generation, 2);
         assert_eq!(worker.transport.sent_payloads().len(), 3); // New version, no stale role report.
         worker.forward_event(&snapshot(2));
         let last = TelemetryCodecJson.decode(worker.transport.sent_payloads().last().unwrap()).unwrap();
@@ -676,7 +713,10 @@ mod tests {
     #[test]
     fn system_resource_snapshot_queued_before_reconnect_is_not_forwarded_as_fresh() {
         let (_, source) = telemetry_channel();
-        let mut worker = TelemetryWorker::new(source, MockTransport::new());
+        let mut worker = TelemetryWorker::new(source, MockTransport::new()).with_options(TelemetryOptions {
+            report_system_resources: true,
+            ..Default::default()
+        });
         let snapshot = |generation| TelemetryEvent::SysResourceSnapshot {
             generation,
             cpu_logical_cores: Some(4),
@@ -693,7 +733,7 @@ mod tests {
         worker.connected = false;
         worker.last_connect_attempt = Some(Instant::now() - RECONNECT_DELAY);
         worker.forward_event(&snapshot(1));
-        assert_eq!(worker.radio_snapshot_generation, 2);
+        assert_eq!(worker.snapshot_generation, 2);
         assert_eq!(worker.transport.sent_payloads().len(), 3); // Version only; no stale resources.
         worker.forward_event(&snapshot(2));
         assert_eq!(worker.transport.sent_payloads().len(), 4);

@@ -20,13 +20,13 @@ pub struct CfgTelemetry {
     pub ca_cert: Option<String>,
     /// Optional (username, password) for HTTP Basic authentication
     pub credentials: Option<(String, SecretField)>,
-    /// Limit implicit reporting to station monitoring events.
+    /// Limit automatic reporting to station monitoring events.
     pub automatic_hamtetra: bool,
     /// Opt-in radio and MCCH-role snapshots for receivers supporting both new variants.
     pub radio_state_snapshot: bool,
     /// Report station-measured WebSocket Ping/Pong RTT only to a compatible receiver.
     pub report_link_latency: bool,
-    /// Export local CPU/RAM, host board and active SDR models to a compatible receiver.
+    /// Export local CPU/RAM, host board information to a compatible receiver.
     pub report_system_resources: bool,
     /// Optional station name reported with the location (shown on the Brew server map)
     pub site_name: Option<String>,
@@ -36,7 +36,7 @@ pub struct CfgTelemetry {
 }
 
 impl CfgTelemetry {
-    /// Derive the default receiver from an eligible station's effective Brew profile.
+    /// Derive the automatic receiver from an eligible station's effective Brew profile.
     pub fn automatic_for_hamtetra(cfg: &StackConfig) -> Option<Self> {
         let brew = cfg.brew.as_ref()?;
         let host = brew.host.strip_suffix('.').unwrap_or(&brew.host);
@@ -71,7 +71,9 @@ impl CfgTelemetry {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TelemetrySwitch {
-    pub(super) enabled: bool,
+    // Distinguish the legacy HamTetra switch from an empty or explicit manual section.
+    pub(super) enabled: Option<bool>,
+    pub(super) automatic: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -83,6 +85,9 @@ pub(super) enum TelemetrySection {
 
 #[derive(Deserialize)]
 pub struct CfgTelemetryDto {
+    /// Keep a manual endpoint on file while using the station's Brew profile.
+    #[serde(default)]
+    pub automatic: bool,
     /// Telemetry server hostname or IP
     pub host: String,
     /// Telemetry server port
@@ -102,7 +107,7 @@ pub struct CfgTelemetryDto {
     /// Report station-measured WebSocket Ping/Pong RTT only to a compatible receiver.
     #[serde(default)]
     pub report_link_latency: bool,
-    /// Export local CPU/RAM, host board and active SDR models to a compatible receiver.
+    /// Export local CPU/RAM, host board information to a compatible receiver.
     #[serde(default)]
     pub report_system_resources: bool,
     /// Optional station name reported with the location
@@ -171,30 +176,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn system_resources_requires_its_own_explicit_opt_in() {
-        let config =
-            apply_telemetry_patch(toml::from_str("host='telemetry.example.net'\nport=443\nreport_system_resources=true\n").unwrap())
-                .unwrap();
-        assert!(config.report_system_resources);
-        assert!(!config.radio_state_snapshot && !config.report_link_latency);
-    }
-
-    #[test]
-    fn link_latency_requires_a_separate_explicit_opt_in() {
-        let config =
-            apply_telemetry_patch(toml::from_str("host='telemetry.example.net'\nport=443\nreport_link_latency=true\n").unwrap()).unwrap();
-        assert!(config.report_link_latency);
-        assert!(!config.radio_state_snapshot);
-    }
-
-    #[test]
-    fn radio_state_snapshot_requires_explicit_opt_in() {
-        let base = "host = 'telemetry.example.net'\nport = 443\nuse_tls = true\n";
-        let default = apply_telemetry_patch(toml::from_str(base).unwrap()).unwrap();
-        assert!(!default.radio_state_snapshot);
-        assert!(!default.report_link_latency);
-        assert!(!default.report_system_resources);
-        let enabled = apply_telemetry_patch(toml::from_str(&format!("{base}radio_state_snapshot = true\n")).unwrap()).unwrap();
-        assert!(enabled.radio_state_snapshot);
+    fn new_events_require_independent_opt_in() {
+        let base = "host = 'telemetry.example.net'\nport = 443\n";
+        for (setting, expected) in [
+            ("", (false, false, false)),
+            ("radio_state_snapshot = true", (true, false, false)),
+            ("report_link_latency = true", (false, true, false)),
+            ("report_system_resources = true", (false, false, true)),
+        ] {
+            let cfg = apply_telemetry_patch(toml::from_str(&format!("{base}{setting}")).unwrap()).unwrap();
+            assert!(!cfg.automatic_hamtetra);
+            assert_eq!((cfg.radio_state_snapshot, cfg.report_link_latency, cfg.report_system_resources), expected);
+        }
     }
 }

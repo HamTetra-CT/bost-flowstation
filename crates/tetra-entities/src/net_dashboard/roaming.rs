@@ -11,7 +11,7 @@ use tetra_core::CellId;
 use toml::{Table, Value as TomlValue};
 
 /// Brew extensions shown as server features: `fleet-control` (Fleet Control, offered on the Brew link or the control channel, with its switch), the ones this station uses (FlowStation ↔ brew-server, opt-in), plus `issi-check` (a brew-server answers it for another server's Multi Network link) and `mni` (Multi Network visitors; this station does not use it yet).
-const HANDOVER_EXTENSIONS: &[&str] = &["fleet-control", "bts-info", "handover-v1", "ms-cell", "ms-moved", "ms-reselection", "call-restore", "call-handoff", "cell-directory", "group-access", "group-sds", "dgna-report", "issi-check", "mni", "sds-time", "emergency-end", "status-msg"];
+const HANDOVER_EXTENSIONS: &[&str] = &["fleet-control", "bts-info", "handover-v1", "ms-cell", "ms-moved", "ms-reselection", "call-restore", "call-handoff", "cell-directory", "group-access", "group-sds", "dgna-report", "issi-check", "mni", "sds-time", "emergency-end", "status-msg", "ms-disable", "server-notice", "rssi-dbm"];
 
 /// Integer neighbour keys with their maximum (field widths, TS 100 392-2 table 18.64).
 const NEIGHBOUR_INT_KEYS: &[(&str, i64)] = &[
@@ -405,10 +405,9 @@ pub fn roaming_json(config_path: &str, shared: Option<&SharedConfig>) -> Result<
         "presence_response_secs": cfg.cell.presence_response_secs,
         "service_details": service_details,
         "telemetry": link_section_json(&table, "telemetry"),
+        // Never serialise the derived credentials or put them in the manual form.
         "telemetry_automatic": CfgTelemetry::automatic_for_hamtetra(&cfg).map(|t| json!({
-            "host": t.host,
-            "port": t.port,
-            "use_tls": t.use_tls,
+            "host": t.host, "port": t.port, "use_tls": t.use_tls,
         })),
         "command": link_section_json(&table, "command"),
         "fleet_control": crate::net_dashboard::fleet::status_json(&table, &cfg, shared),
@@ -438,6 +437,7 @@ fn link_section_json(table: &Table, key: &str) -> JsonValue {
         "password_set": t.get("password").and_then(|v| v.as_str()).is_some_and(|p| !p.is_empty()),
     });
     if key == "telemetry" {
+        out["automatic"] = json!(t.get("automatic").and_then(TomlValue::as_bool).unwrap_or(false));
         out["site_name"] = json!(s("site_name"));
         out["latitude"] = json!(f("latitude"));
         out["longitude"] = json!(f("longitude"));
@@ -450,11 +450,19 @@ fn link_section_json(table: &Table, key: &str) -> JsonValue {
 /// "latitude": x, "longitude": x` (both or neither). `"ca_cert": s` sets the CA certificate file
 /// (an absolute path to a readable DER or PEM certificate, needs TLS); empty removes it, missing
 /// keeps it (older pages and scripts). An empty password keeps the saved one, an empty username
-/// removes the login. Para a telemetria, `null` repõe o modo automático e
-/// `{"enabled": false}` desativa o envio e conserva os valores manuais guardados.
+/// removes the login. Telemetry mode-only requests leave the saved manual endpoint intact.
+/// Only a full manual request can change it. Legacy forms still send the host directly.
 pub(crate) fn apply_link_section(table: &mut Table, key: &str, v: &JsonValue) -> Result<(), String> {
+    // The previous HamTetra dashboard used null to restore the automatic default.
+    // Keep an existing manual receiver available for a later switch back.
     if key == "telemetry" && v.is_null() {
-        table.remove(key);
+        if table.get(key).and_then(|v| v.get("host")).is_some() {
+            let section = table_mut(table, key)?;
+            section.remove("enabled");
+            section.insert("automatic".into(), TomlValue::Boolean(true));
+        } else {
+            table.remove(key);
+        }
         return Ok(());
     }
     let obj = v.as_object().ok_or_else(|| format!("{key} must be an object"))?;
@@ -462,6 +470,26 @@ pub(crate) fn apply_link_section(table: &mut Table, key: &str, v: &JsonValue) ->
         None | Some(JsonValue::Null) => true,
         Some(v) => v.as_bool().ok_or_else(|| format!("{key}.enabled must be true or false"))?,
     };
+    if key == "telemetry" {
+        let automatic = match obj.get("automatic") {
+            None => false,
+            Some(v) => v.as_bool().ok_or("telemetry.automatic must be true or false")?,
+        };
+        if automatic || (!enabled && !obj.contains_key("host")) {
+            if obj.keys().any(|k| !matches!(k.as_str(), "enabled" | "automatic")) {
+                return Err("telemetry: mode changes cannot override manual settings".into());
+            }
+            let section = table_mut(table, key)?;
+            if enabled {
+                section.remove("enabled");
+                section.insert("automatic".into(), TomlValue::Boolean(true));
+            } else {
+                section.remove("automatic");
+                section.insert("enabled".into(), TomlValue::Boolean(false));
+            }
+            return Ok(());
+        }
+    }
     let text = |k: &str| obj.get(k).and_then(|v| v.as_str()).map(str::trim).unwrap_or_default().to_string();
     let host = text("host");
     if host.contains(char::is_whitespace) {
@@ -471,9 +499,9 @@ pub(crate) fn apply_link_section(table: &mut Table, key: &str, v: &JsonValue) ->
         if enabled {
             return Err(format!("{key}.host: a host name or address is required"));
         }
-        // Uma página anterior enviava um formulário vazio ao guardar outras opções.
-        // Conserva uma desativação já guardada sem desativar implicitamente o modo automático.
-        if key == "telemetry" && (!obj.contains_key("host") || table.contains_key(key)) {
+        // Old pages submit a blank host even on unrelated edits. Deleting a
+        // saved opt-out here would restore the HamTetra automatic default.
+        if key == "telemetry" && table.contains_key(key) {
             table_mut(table, key)?.insert("enabled".into(), TomlValue::Boolean(false));
         } else {
             table.remove(key);
@@ -500,6 +528,9 @@ pub(crate) fn apply_link_section(table: &mut Table, key: &str, v: &JsonValue) ->
     let password = obj.get("password").and_then(|v| v.as_str()).unwrap_or_default().to_string();
 
     let section = table_mut(table, key)?;
+    if key == "telemetry" {
+        section.remove("automatic");
+    }
     if enabled {
         section.remove("enabled");
     } else {
@@ -803,8 +834,16 @@ pub fn apply_roaming(original: &str, body: &JsonValue) -> Result<String, String>
     }
 
     collapse_single_network(&mut table);
-    let text = toml::to_string_pretty(&table).map_err(|e| e.to_string())?;
+    let text = super::profiles::render_keeping_comments(original, &table)?;
     let mut cfg = parsing::from_toml_str(&text).map_err(|e| format!("resulting config does not parse: {e}"))?;
+    // Validate a new opt-in against the resulting profile, including any network edits in
+    // this save. Later profile changes can suspend the link without blocking other edits.
+    if let Some(t) = obj.get("telemetry")
+        && t["automatic"] == true && t["enabled"] != false
+        && !cfg.telemetry.as_ref().is_some_and(|t| t.automatic_hamtetra)
+    {
+        return Err("Automatic telemetry requires a HamTetra Brew login over TLS and all cells on the same network".into());
+    }
     cfg.validate().map_err(|e| format!("resulting config is invalid: {e}"))?;
     // What the cells will broadcast: own list plus siblings must still fit and stay unique.
     cfg.add_sibling_neighbours();
@@ -812,6 +851,99 @@ pub fn apply_roaming(original: &str, body: &JsonValue) -> Result<String, String>
         if c.neighbor_cells_ca.iter().any(|n| n.main_carrier_number == c.main_carrier) {
             return Err(format!("cell {}: a neighbour uses the cell's own carrier", id.0));
         }
+    }
+    Ok(text)
+}
+
+/// `presence_check_secs` of every cell of a config (0 = off). A `[[cells]]` entry may set its own.
+fn presence_by_cell(cfg: &tetra_config::bluestation::StackConfig) -> Vec<(u8, u32)> {
+    cfg.cells().iter().map(|(id, c, _)| (id.0, c.presence_check_secs)).collect()
+}
+
+/// GET /api/presence-check: whether the presence check runs anywhere on this station, for the
+/// notice after login. Looks at the running station and at the config file (a saved value that
+/// is not applied yet counts too), on every cell (see [`presence_status_json`]), plus
+/// `"answer"`: the operator's answer to the notice in `setup.json` (`null` = not answered yet,
+/// `"off"`, `"keep_on"`); the notice only comes while it is `null`.
+pub fn presence_check_status(config_path: &str, shared: Option<&SharedConfig>) -> JsonValue {
+    let running = shared.map(|s| presence_by_cell(&s.config()));
+    let configured = configured_presence(config_path);
+    let mut v = presence_status_json(running.as_deref(), configured.as_deref());
+    v["answer"] = json!(crate::net_dashboard::setup::read_setup_state(config_path).presence_notice);
+    // What switching it off means for a radio that is gone without signing off.
+    let periodic = shared.map(|s| periodic_signoff_secs(&s.config())).or_else(|| configured_config(config_path).map(|c| periodic_signoff_secs(&c)));
+    v["periodic_secs"] = json!(periodic);
+    v
+}
+
+/// Without the presence check, a radio that lost the connection without signing off stays
+/// registered until the periodic registration check (`periodic_registration_secs`, T351) signs it
+/// off: the longest interval of the cells, 0 when a cell has it off (never signed off there).
+fn periodic_signoff_secs(cfg: &tetra_config::bluestation::StackConfig) -> u32 {
+    let cells: Vec<u32> = cfg.cells().iter().map(|(_, c, _)| c.periodic_registration_secs).collect();
+    if cells.contains(&0) { 0 } else { cells.into_iter().max().unwrap_or(0) }
+}
+
+fn configured_config(config_path: &str) -> Option<tetra_config::bluestation::StackConfig> {
+    std::fs::read_to_string(config_path).ok().and_then(|t| parsing::from_toml_str(&t).ok())
+}
+
+fn configured_presence(config_path: &str) -> Option<Vec<(u8, u32)>> {
+    configured_config(config_path).map(|c| presence_by_cell(&c))
+}
+
+/// After POST /api/presence-check/off was saved: remember the answer "off" when the saved config
+/// really has the check off on every cell. Returns whether it was stored.
+pub fn remember_presence_off(config_path: &str) -> bool {
+    let off = configured_presence(config_path).is_some_and(|cells| cells.iter().all(|(_, s)| *s == 0));
+    off && crate::net_dashboard::setup::set_presence_notice(config_path, Some(crate::net_dashboard::setup::PresenceNotice::Off)).is_ok()
+}
+
+/// POST /api/presence-check/answer: `{"answer": "keep_on"}` (the operator keeps the check on) or
+/// `{"answer": null}` (ask again). "off" is only stored by switching the check off.
+pub fn apply_presence_answer(config_path: &str, body: &JsonValue) -> Result<(), String> {
+    use crate::net_dashboard::setup::{PresenceNotice, set_presence_notice};
+    let answer = match body.get("answer") {
+        Some(JsonValue::Null) => None,
+        Some(v) if v == "keep_on" => Some(PresenceNotice::KeepOn),
+        _ => return Err("answer must be \"keep_on\" or null".into()),
+    };
+    set_presence_notice(config_path, answer)
+}
+
+/// `{"active": bool, "secs": N, "running_secs": N|null, "configured_secs": N|null, "cells": [id, ..]}`:
+/// `secs` is the shortest interval in use, the `*_secs` values the shortest per source (0 = off,
+/// null = not known), `cells` the cells where either source has it on.
+fn presence_status_json(running: Option<&[(u8, u32)]>, configured: Option<&[(u8, u32)]>) -> JsonValue {
+    let shortest = |cells: &[(u8, u32)]| cells.iter().map(|(_, s)| *s).filter(|s| *s != 0).min().unwrap_or(0);
+    let mut cells: Vec<u8> = running.into_iter().chain(configured).flatten().filter(|(_, s)| *s != 0).map(|(id, _)| *id).collect();
+    cells.sort_unstable();
+    cells.dedup();
+    let secs = running.into_iter().chain(configured).map(shortest).filter(|s| *s != 0).min().unwrap_or(0);
+    json!({
+        "active": secs != 0,
+        "secs": secs,
+        "running_secs": running.map(shortest),
+        "configured_secs": configured.map(shortest),
+        "cells": cells,
+    })
+}
+
+/// POST /api/presence-check/off: `presence_check_secs = 0` in `[cell_info]` and no own value in
+/// any `[[cells]]` entry (they inherit the 0). Returns the new config text (validated).
+pub fn presence_check_off(original: &str) -> Result<String, String> {
+    let mut table: Table = toml::from_str(original).map_err(|e| format!("config does not parse: {e}"))?;
+    table_mut(&mut table, "cell_info")?.insert("presence_check_secs".into(), TomlValue::Integer(0));
+    for entry in table.get_mut("cells").and_then(|v| v.as_array_mut()).into_iter().flatten() {
+        if let Some(cell_info) = entry.as_table_mut().and_then(|e| e.get_mut("cell_info")).and_then(|v| v.as_table_mut()) {
+            cell_info.remove("presence_check_secs");
+        }
+    }
+    let text = super::profiles::render_keeping_comments(original, &table)?;
+    let cfg = parsing::from_toml_str(&text).map_err(|e| format!("resulting config does not parse: {e}"))?;
+    cfg.validate().map_err(|e| format!("resulting config is invalid: {e}"))?;
+    if let Some((id, secs)) = presence_by_cell(&cfg).into_iter().find(|(_, s)| *s != 0) {
+        return Err(format!("cell {id} still runs the presence check ({secs} s)"));
     }
     Ok(text)
 }
@@ -968,6 +1100,134 @@ main_carrier = 1525
             let err = apply_roaming(BASE, &json!({"presence_check_secs": bad})).unwrap_err();
             assert!(err.contains("presence_check_secs must be 0-3600"), "{err}");
         }
+    }
+
+    /// BASE with `presence_check_secs` set in `[cell_info]` and / or in cell 1's own `cell_info`.
+    fn with_presence(primary: Option<u32>, cell1: Option<u32>) -> String {
+        let mut text = BASE.to_string();
+        if let Some(v) = primary {
+            text = text.replace("[cell_info]\n", &format!("[cell_info]\npresence_check_secs = {v}\n"));
+        }
+        if let Some(v) = cell1 {
+            text = text.replace("[cells.cell_info]\n", &format!("[cells.cell_info]\npresence_check_secs = {v}\n"));
+        }
+        text
+    }
+
+    /// The notice after login (Sebastian 2026-12-11) only comes when the check really runs: on
+    /// any cell, in the running station or in the saved config.
+    #[test]
+    fn presence_status_is_active_only_when_a_cell_runs_the_check() {
+        let status = |file: &str, running: Option<&str>| {
+            let f = write(file);
+            let shared = running.map(|t| SharedConfig::from_parts(parsing::from_toml_str(t).unwrap(), None));
+            presence_check_status(f.str(), shared.as_ref())
+        };
+        let off = status(BASE, Some(BASE));
+        assert_eq!(off["active"], false, "{off}");
+        assert_eq!((off["secs"].as_u64(), off["running_secs"].as_u64(), off["configured_secs"].as_u64()), (Some(0), Some(0), Some(0)));
+        assert_eq!(off["cells"], json!([]));
+        let zero = with_presence(Some(0), None);
+        assert_eq!(status(&zero, Some(&zero))["active"], false, "an explicit 0 is off");
+
+        let on = with_presence(Some(30), None);
+        let v = status(&on, Some(&on));
+        assert_eq!(v["active"], true, "{v}");
+        assert_eq!(v["secs"], 30);
+        assert_eq!(v["cells"], json!([0, 1]), "cell 1 inherits the primary's value");
+
+        let only_cell1 = with_presence(None, Some(45));
+        let v = status(&only_cell1, Some(&only_cell1));
+        assert_eq!((v["active"].as_bool(), v["secs"].as_u64()), (Some(true), Some(45)), "{v}");
+        assert_eq!(v["cells"], json!([1]));
+
+        let v = status(&on, Some(BASE));
+        assert_eq!(v["active"], true, "saved but not applied yet: {v}");
+        assert_eq!((v["running_secs"].as_u64(), v["configured_secs"].as_u64()), (Some(0), Some(30)));
+        let v = status(BASE, Some(&on));
+        assert_eq!(v["active"], true, "still running although the file says off: {v}");
+        assert_eq!((v["running_secs"].as_u64(), v["configured_secs"].as_u64()), (Some(30), Some(0)));
+
+        let v = status(&on, None);
+        assert_eq!((v["active"].as_bool(), v["running_secs"].clone()), (Some(true), JsonValue::Null), "no running config: the file decides");
+        let v = presence_check_status("/nonexistent/config.toml", None);
+        assert_eq!(v["active"], false, "nothing known, nothing shown: {v}");
+    }
+
+    /// The warning says when a radio that is gone without signing off is signed off once the
+    /// check is off (Sebastian 2026-12-12): the periodic registration interval, from the config.
+    #[test]
+    fn presence_status_names_the_periodic_registration_interval() {
+        let status = |file: &str, running: Option<&str>| {
+            let f = write(file);
+            let shared = running.map(|t| SharedConfig::from_parts(parsing::from_toml_str(t).unwrap(), None));
+            presence_check_status(f.str(), shared.as_ref())["periodic_secs"].clone()
+        };
+        let periodic = |primary: u32, cell1: Option<u32>| {
+            let mut text = with_presence(Some(30), None).replace("[cell_info]\n", &format!("[cell_info]\nperiodic_registration_secs = {primary}\n"));
+            if let Some(v) = cell1 {
+                text = text.replace("[cells.cell_info]\n", &format!("[cells.cell_info]\nperiodic_registration_secs = {v}\n"));
+            }
+            text
+        };
+        let on = with_presence(Some(30), None);
+        assert_eq!(status(&on, Some(&on)), 3600, "default one hour");
+        let p90 = periodic(5400, None);
+        assert_eq!(status(&p90, Some(&p90)), 5400);
+        assert_eq!(status(&on, Some(&p90)), 5400, "the running station decides");
+        assert_eq!(status(&p90, None), 5400, "no running config: the file decides");
+        let p0 = periodic(0, None);
+        assert_eq!(status(&p0, Some(&p0)), 0, "periodic registration off: never signed off");
+        let longest = periodic(1800, Some(7200));
+        assert_eq!(status(&longest, Some(&longest)), 7200, "the longest cell");
+        assert_eq!(presence_check_status("/nonexistent/config.toml", None)["periodic_secs"], JsonValue::Null);
+    }
+
+    #[test]
+    fn presence_off_switches_every_cell_off() {
+        for text in [with_presence(Some(30), None), with_presence(Some(30), Some(60)), with_presence(None, Some(45)), BASE.to_string()] {
+            let out = presence_check_off(&text).unwrap();
+            let cfg = parsing::from_toml_str(&out).unwrap();
+            assert_eq!(presence_by_cell(&cfg), vec![(0, 0), (1, 0)], "{text}");
+            assert!(out.contains("presence_check_secs = 0"), "written as off: {out}");
+            assert_eq!(cfg.extra_cells[0].cell.main_carrier, 1525, "the rest stays");
+            let f = write(&out);
+            assert_eq!(presence_check_status(f.str(), None)["active"], false);
+        }
+        assert!(presence_check_off("not = [toml").unwrap_err().contains("does not parse"));
+    }
+
+    /// Sebastian 2026-12-11: the answer is kept like the first setup (`setup.json` next to the
+    /// config): not answered = notice while the check is on; "off" / "keep_on" = no notice.
+    #[test]
+    fn presence_answer_is_stored_next_to_the_config() {
+        let dir = std::env::temp_dir().join(format!("presence-answer-{}-{}", std::process::id(), tempfile_path::rand_suffix()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.toml");
+        let path = config.to_str().unwrap();
+        std::fs::write(&config, with_presence(Some(30), None)).unwrap();
+        crate::net_dashboard::setup::mark_complete(path, false).unwrap();
+
+        let v = presence_check_status(path, None);
+        assert_eq!((v["active"].as_bool(), v["answer"].clone()), (Some(true), JsonValue::Null), "not answered yet: {v}");
+
+        apply_presence_answer(path, &json!({"answer": "keep_on"})).unwrap();
+        let v = presence_check_status(path, None);
+        assert_eq!((v["active"].as_bool(), v["answer"].as_str()), (Some(true), Some("keep_on")), "{v}");
+        assert!(crate::net_dashboard::setup::read_setup_state(path).setup_complete, "the first setup state stays");
+
+        assert!(!remember_presence_off(path), "not stored while the saved config still runs the check");
+        assert_eq!(presence_check_status(path, None)["answer"], "keep_on");
+        std::fs::write(&config, presence_check_off(&with_presence(Some(30), Some(45))).unwrap()).unwrap();
+        assert!(remember_presence_off(path));
+        assert_eq!(presence_check_status(path, None)["answer"], "off");
+
+        apply_presence_answer(path, &json!({"answer": null})).unwrap();
+        assert_eq!(presence_check_status(path, None)["answer"], JsonValue::Null, "null asks again");
+        for bad in [json!({"answer": "off"}), json!({"answer": 1}), json!({})] {
+            assert!(apply_presence_answer(path, &bad).is_err(), "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1240,7 +1500,7 @@ main_carrier = 1525
         let t = cfg.telemetry.as_ref().expect("telemetry on");
         assert_eq!((t.host.as_str(), t.port, t.use_tls), ("telemetry.example", 443, true));
         assert_eq!(
-            t.credentials.as_ref().map(|(username, password)| (username.as_str(), password.as_ref())),
+            t.credentials.as_ref().map(|(user, password)| (user.as_str(), password.as_ref())),
             Some(("1000001", "tele-secret")),
         );
         assert_eq!(t.site_name.as_deref(), Some("Vienna"));
@@ -1293,13 +1553,80 @@ main_carrier = 1525
     }
 
     #[test]
-    fn automatic_telemetry_is_visible_without_exposing_credentials_and_can_be_switched_off() {
+    fn automatic_telemetry_reuses_brew_and_never_copies_the_login() {
+        let base = BASE.replace("brew.example", "core.hamtetra.pt").replace("tls = false", "tls = true")
+            .replace("password = \"x\"", "password = \"synthetic-brew-secret\"");
+        let state = |text: &str| roaming_json(write(text).str(), None).unwrap();
+        let before = state(&base);
+        assert!(before["telemetry"].is_null());
+        assert_eq!(before["telemetry_automatic"], json!({"host":"core.hamtetra.pt", "port":443, "use_tls":true}));
+        let auto = json!({"telemetry": {"enabled": true, "automatic": true}});
+        let saved = apply_roaming(&base, &auto).unwrap();
+        let t = parsing::from_toml_str(&saved).unwrap().telemetry.unwrap();
+        assert!(t.automatic_hamtetra && t.use_tls);
+        assert_eq!(t.credentials.unwrap().1.as_ref(), "synthetic-brew-secret");
+        let table: Table = toml::from_str(&saved).unwrap();
+        assert_eq!(table["telemetry"].as_table().unwrap().len(), 1);
+        assert_eq!(table["telemetry"]["automatic"].as_bool(), Some(true));
+        let v = state(&saved);
+        assert_eq!(v["telemetry"]["automatic"], true);
+        assert_eq!(v["telemetry"]["enabled"], true);
+        assert!(v["telemetry"]["username"].is_null());
+        assert_eq!(v["telemetry"]["password_set"], false);
+        assert!(!v.to_string().contains("synthetic-brew-secret"));
+        let disabled = apply_roaming(&saved, &json!({"telemetry": {"enabled": false}})).unwrap();
+        assert_eq!(state(&disabled)["telemetry"]["enabled"], false);
+        assert!(parsing::from_toml_str(&disabled).unwrap().telemetry.is_none());
+        let saved = apply_roaming(&disabled, &auto).unwrap();
+        assert!(parsing::from_toml_str(&saved).unwrap().telemetry.unwrap().automatic_hamtetra);
+    }
+
+    #[test]
+    fn automatic_telemetry_keeps_manual_settings_separate_across_mode_and_profile_changes() {
+        let base = BASE.replace("brew.example", "core.hamtetra.pt").replace("tls = false", "tls = true");
+        let mut manual = json!({"telemetry": {"enabled": true, "automatic": false,
+            "host": "manual.example", "port": 9443, "use_tls": true, "site_name": "Test",
+            "username": "manual-user", "password": "manual-secret", "latitude": 10, "longitude": 20}});
+        let auto = json!({"telemetry": {"enabled": true, "automatic": true}});
+        let off = json!({"telemetry": {"enabled": false}});
+        let saved = apply_roaming(&base, &manual).unwrap();
+        let saved = apply_roaming(&saved, &auto).unwrap();
+        let t = parsing::from_toml_str(&saved).unwrap().telemetry.unwrap();
+        assert_eq!(t.host, "core.hamtetra.pt");
+        assert!(t.site_location.is_none() && t.site_name.is_none());
+        assert_eq!(t.credentials.unwrap().0, "1000001");
+        let changed = saved.replace("core.hamtetra.pt", "other.example");
+        let changed = apply_roaming(&changed, &json!({"presence_check_secs": 60})).unwrap();
+        assert!(parsing::from_toml_str(&changed).unwrap().telemetry.is_none());
+        let unavailable = roaming_json(write(&changed).str(), None).unwrap();
+        assert_eq!(unavailable["telemetry"]["automatic"], true);
+        assert!(unavailable["telemetry_automatic"].is_null());
+        assert!(!unavailable.to_string().contains("manual-secret"));
+        assert!(apply_roaming(BASE, &auto).is_err());
+        let disabled = apply_roaming(&saved, &off).unwrap();
+        assert!(parsing::from_toml_str(&disabled).unwrap().telemetry.is_none());
+        manual["telemetry"]["password"] = json!("");
+        let legacy = apply_roaming(&disabled, &json!({"telemetry": null})).unwrap();
+        assert!(parsing::from_toml_str(&legacy).unwrap().telemetry.unwrap().automatic_hamtetra);
+        for from in [&saved, &disabled, &legacy] {
+            let restored = apply_roaming(from, &manual).unwrap();
+            let t = parsing::from_toml_str(&restored).unwrap().telemetry.unwrap();
+            assert!(!t.automatic_hamtetra);
+            assert_eq!((t.host.as_str(), t.port), ("manual.example", 9443));
+            assert_eq!(t.site_location, Some((10.0, 20.0)));
+            assert_eq!(t.credentials.unwrap().1.as_ref(), "manual-secret");
+        }
+    }
+
+    #[test]
+    fn legacy_blank_form_cannot_clear_a_hamtetra_opt_out() {
         let base = BASE
             .replace("brew.example", "core.hamtetra.pt")
             .replace("port = 3000", "port = 443")
             .replace("tls = false", "tls = true")
             .replace("username = 1000001", "username = 268000101")
             .replace(r#"password = "x""#, r#"password = "synthetic-brew-password""#);
+        assert!(parsing::from_toml_str(&base).unwrap().telemetry.unwrap().automatic_hamtetra);
         let f = write(&base);
         let state = roaming_json(f.str(), None).unwrap();
         assert!(state["telemetry"].is_null());
@@ -1356,6 +1683,9 @@ main_carrier = 1525
     #[test]
     fn bad_telemetry_and_command_input_is_refused() {
         let bad = [
+            json!({"telemetry": {"enabled": true, "automatic": "true"}}),
+            json!({"telemetry": {"enabled": true, "automatic": true, "host": "other.example"}}),
+            json!({"telemetry": {"enabled": true, "automatic": true, "ca_cert": "/tmp/override"}}),
             json!({"telemetry": {"enabled": true, "host": ""}}),
             json!({"telemetry": {"enabled": true, "host": "a b", "port": 443}}),
             json!({"telemetry": {"enabled": true, "host": "t", "port": 0}}),

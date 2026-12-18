@@ -29,6 +29,11 @@ pub struct TelemetryCodecJson;
 impl TelemetryCodecJson {
     /// Encode a [`TelemetryEvent`] to JSON bytes.
     pub fn encode(&self, event: &TelemetryEvent) -> Vec<u8> {
+        if let TelemetryEvent::MsRssi { issi, rssi_dbfs } = event {
+            if let Some(reference) = crate::rssi_reference::reading(*rssi_dbfs) {
+                return encode_referenced_rssi(*issi, *rssi_dbfs, reference);
+            }
+        }
         serde_json::to_vec(event).unwrap_or_default()
     }
 
@@ -36,6 +41,20 @@ impl TelemetryCodecJson {
     pub fn decode(&self, payload: &[u8]) -> Result<TelemetryEvent, NetworkError> {
         serde_json::from_slice(payload).map_err(|e| NetworkError::SerializationError(format!("telemetry decode: {}", e)))
     }
+}
+
+/// Extend the externally tagged JSON event without changing the existing Rust event or bitcode.
+fn encode_referenced_rssi(issi: u32, rssi_dbfs: f32, reference: crate::rssi_reference::ReferencedRssi) -> Vec<u8> {
+    #[derive(serde::Serialize)]
+    enum Event {
+        MsRssi {
+            issi: u32,
+            rssi_dbfs: f32,
+            #[serde(flatten)]
+            reference: crate::rssi_reference::ReferencedRssi,
+        },
+    }
+    serde_json::to_vec(&Event::MsRssi { issi, rssi_dbfs, reference }).unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -204,6 +223,25 @@ mod tests {
             panic!("expected Registration");
         };
         assert_eq!(issi, 1234);
+    }
+
+    #[test]
+    fn test_json_rssi_unchanged_without_a_reference() {
+        let event = TelemetryEvent::MsRssi { issi: 1234, rssi_dbfs: -35.0 };
+        assert_eq!(TelemetryCodecJson.encode(&event), serde_json::to_vec(&event).unwrap());
+    }
+
+    #[test]
+    fn test_referenced_rssi_preserves_raw_event_and_legacy_decode() {
+        let reference = crate::rssi_reference::reading_from_offset(-35.0, -50.0).unwrap();
+        let payload = encode_referenced_rssi(1234, -35.0, reference);
+        let value: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        let rssi = &value["MsRssi"];
+        assert_eq!(rssi["rssi_dbfs"], -35.0);
+        assert_eq!(rssi["rssi_dbm"], -85.0);
+        assert_eq!(rssi["rssi_dbm_mode"], "one-point-reference");
+        assert_eq!(rssi["rssi_offset_db"], -50.0);
+        assert!(matches!(TelemetryCodecJson.decode(&payload), Ok(TelemetryEvent::MsRssi { issi: 1234, rssi_dbfs }) if rssi_dbfs == -35.0));
     }
 
     #[test]
